@@ -189,6 +189,25 @@ export default function ManageProvidersModal({
       })
     : combinedTemplates;
 
+  const findConfiguredProviderForTemplate = (tmpl) => {
+    const tid = String(tmpl?.id || '').toLowerCase();
+    if (!tid) return null;
+    return (
+      customProviders.find((p) => {
+        const pTemplate = String(p?.templateId || '').toLowerCase();
+        const pCli = String(p?.cliProviderId || '').toLowerCase();
+        const pId = String(p?.id || '').toLowerCase();
+        return (
+          pTemplate === tid ||
+          pCli === tid ||
+          pId === tid ||
+          pId === `cli-${tid}` ||
+          (tid === 'orion' && /orion ai \(official\)|orion official/i.test(p?.name || ''))
+        );
+      }) || null
+    );
+  };
+
   // Active Provider being managed in 'manage' view
   const currentProvider = customProviders.find((p) => p.id === managingProviderId) || null;
   const currentTemplate = combinedTemplates.find((t) => t.id === selectedTemplateId) || getTemplateById(selectedTemplateId);
@@ -724,6 +743,9 @@ export default function ManageProvidersModal({
                                   {enabledModels} model aktif
                                 </span>
                               )}
+                              {prov.fromCliAuth && (
+                                <span className="provider-saved-cli-tag">CLI Sync</span>
+                              )}
                             </div>
                             <div className="provider-saved-meta">
                               <code className="provider-code-chip">{keyCount} koneksi</code>
@@ -773,35 +795,47 @@ export default function ManageProvidersModal({
                   />
                 </div>
                 <div className="provider-cards-stack">
-                  {filteredTemplates.map((tmpl) => (
-                    <button
-                      key={tmpl.id}
-                      type="button"
-                      className="provider-template-card"
-                      onClick={() => handleOpenAdd(tmpl)}
-                    >
-                      <div className="provider-card-left-icon">
-                        {getProviderIcon(tmpl.id)}
-                      </div>
-                      <div className="provider-card-center-text">
-                        <div className="provider-card-name-row">
-                          <span className="provider-card-title">{tmpl.name}</span>
-                          <span className="provider-card-pill">{tmpl.category}</span>
+                  {filteredTemplates.map((tmpl) => {
+                    const configuredProvider = findConfiguredProviderForTemplate(tmpl);
+                    return (
+                      <button
+                        key={tmpl.id}
+                        type="button"
+                        className={`provider-template-card${configuredProvider ? ' is-configured' : ''}`}
+                        onClick={() => (configuredProvider ? handleOpenManage(configuredProvider) : handleOpenAdd(tmpl))}
+                      >
+                        <div className="provider-card-left-icon">
+                          {getProviderIcon(tmpl.id)}
                         </div>
-                        <p className="provider-card-desc">{tmpl.description}</p>
-                        <span className="provider-card-url-hint">
-                          {tmpl.hideBaseUrl ? (
-                            <span>Endpoint Resmi Terintegrasi (Otomatis)</span>
-                          ) : (
-                            <>Default: <code>{tmpl.defaultBaseUrl}</code></>
+                        <div className="provider-card-center-text">
+                          <div className="provider-card-name-row">
+                            <span className="provider-card-title">{tmpl.name}</span>
+                            <span className="provider-card-pill">{tmpl.category}</span>
+                            {configuredProvider && (
+                              <span className="provider-card-pill is-connected">
+                                <CheckCircle2 size={11} />
+                                {configuredProvider.fromCliAuth ? 'Terhubung · CLI' : 'Terhubung'}
+                              </span>
+                            )}
+                          </div>
+                          <p className="provider-card-desc">{tmpl.description}</p>
+                          <span className="provider-card-url-hint">
+                            {tmpl.hideBaseUrl ? (
+                              <span>Endpoint Resmi Terintegrasi (Otomatis)</span>
+                            ) : (
+                              <>Default: <code>{tmpl.defaultBaseUrl}</code></>
+                            )}
+                          </span>
+                        </div>
+                        <div className="provider-card-right-arrow">
+                          {configuredProvider && (
+                            <span className="provider-card-manage-hint">Kelola</span>
                           )}
-                        </span>
-                      </div>
-                      <div className="provider-card-right-arrow">
-                        <ChevronRight size={16} />
-                      </div>
-                    </button>
-                  ))}
+                          <ChevronRight size={16} />
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>

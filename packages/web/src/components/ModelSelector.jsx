@@ -8,14 +8,14 @@ import {
 
 const EFFORT_SPEED_MAP = {
   off: '0s',
-  auto: '3.4s',
-  minimal: '2.8s',
-  min: '2.8s',
-  low: '2.2s',
-  medium: '1.6s',
-  high: '1.1s',
-  xhigh: '0.72s',
-  max: '0.42s',
+  auto: '9s',
+  minimal: '7.5s',
+  min: '7.5s',
+  low: '5.8s',
+  medium: '4.2s',
+  high: '2.8s',
+  xhigh: '1.8s',
+  max: '1.05s',
 };
 
 export default function ModelSelector({
@@ -364,8 +364,10 @@ export default function ModelSelector({
                   }}
                 >
                   <div className="cosmic-effort-pixel-grid" aria-hidden="true" />
-                  <div className="cosmic-effort-pixels" aria-hidden="true" />
-                  <div className="cosmic-effort-pixels-fast" aria-hidden="true" />
+                  <div className="cosmic-effort-particles-mask" aria-hidden="true">
+                    <div className="cosmic-effort-pixels" />
+                    <div className="cosmic-effort-pixels-fast" />
+                  </div>
                   <span className="cosmic-effort-thumb" aria-hidden="true" />
                 </div>
                 <input

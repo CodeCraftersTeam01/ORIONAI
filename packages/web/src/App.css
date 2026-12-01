@@ -4628,6 +4628,22 @@ svg[aria-roledescription="error"] {
   letter-spacing: 0.03em;
 }
 
+.provider-saved-cli-tag {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  padding: 0.12rem 0.5rem;
+  border-radius: 9999px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
 .provider-saved-meta {
   display: flex;
   align-items: center;
@@ -4749,6 +4765,10 @@ svg[aria-roledescription="error"] {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.02);
 }
 
+.provider-template-card.is-configured {
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
 .provider-template-card:hover {
   background: var(--bg-card);
   border-color: var(--border-strong);
@@ -4815,6 +4835,22 @@ svg[aria-roledescription="error"] {
   border-radius: 9999px;
   text-transform: uppercase;
   letter-spacing: 0.02em;
+}
+
+.provider-card-pill.is-connected {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.provider-card-manage-hint {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #34d399;
+  margin-right: 4px;
 }
 
 .provider-card-desc {
@@ -17592,14 +17628,28 @@ svg[aria-roledescription="error"] {
   overflow: hidden;
   background: linear-gradient(
     90deg,
-    #172554 0%,
-    #1e40af 30%,
-    #0e7490 62%,
-    #0ea5e9 84%,
-    #2dd4bf 100%
+    rgba(23, 37, 84, 0.22) 0%,
+    rgba(30, 64, 175, 0.48) 28%,
+    rgba(14, 116, 144, 0.78) 62%,
+    rgba(14, 165, 233, 0.92) 84%,
+    rgba(94, 234, 212, 0.96) 100%
   );
-  box-shadow: 0 0 14px rgba(45, 212, 191, 0.28);
-  transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.22);
+  transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cosmic-effort-fill::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(11, 15, 28, 0.58) 0%,
+    rgba(11, 15, 28, 0.18) 32%,
+    transparent 65%
+  );
+  pointer-events: none;
+  z-index: 2;
 }
 
 .cosmic-effort-fill.is-off {
@@ -17607,15 +17657,31 @@ svg[aria-roledescription="error"] {
   box-shadow: none;
 }
 
+.cosmic-effort-fill.is-off::before {
+  opacity: 0;
+}
+
 .cosmic-effort-pixel-grid {
   position: absolute;
   inset: 0;
   pointer-events: none;
   background-image:
-    linear-gradient(to right, rgba(224, 242, 254, 0.12) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(224, 242, 254, 0.12) 1px, transparent 1px);
+    linear-gradient(to right, rgba(224, 242, 254, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(224, 242, 254, 0.07) 1px, transparent 1px);
   background-size: 5px 5px;
-  image-rendering: pixelated;
+  mask-image: linear-gradient(90deg, transparent 0%, transparent 55%, rgba(0, 0, 0, 0.65) 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, transparent 55%, rgba(0, 0, 0, 0.65) 100%);
+  z-index: 1;
+}
+
+.cosmic-effort-particles-mask {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  opacity: calc(0.22 + var(--effort-ratio, 0) * 0.78);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.08) 25%, rgba(0, 0, 0, 0.5) 62%, #000 94%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.08) 25%, rgba(0, 0, 0, 0.5) 62%, #000 94%);
 }
 
 .cosmic-effort-pixels,
@@ -17625,27 +17691,29 @@ svg[aria-roledescription="error"] {
   left: 0;
   height: 100%;
   pointer-events: none;
-  image-rendering: pixelated;
   will-change: transform;
 }
 
 .cosmic-effort-pixels {
   width: 576px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='22' shape-rendering='crispEdges'%3E%3Crect x='4' y='4' width='4' height='4' fill='%23e0f2fe'/%3E%3Crect x='14' y='13' width='4' height='4' fill='%232dd4bf'/%3E%3Crect x='22' y='6' width='3' height='3' fill='%23bae6fd'/%3E%3Crect x='31' y='14' width='4' height='4' fill='%2338bdf8'/%3E%3Crect x='40' y='3' width='3' height='3' fill='%235eead4'/%3E%3Crect x='43' y='10' width='4' height='4' fill='%23ffffff'/%3E%3C/svg%3E");
-  background-size: 48px 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='22'%3E%3Ccircle cx='12' cy='6' r='1.3' fill='%23e0f2fe' opacity='0.85'/%3E%3Ccircle cx='34' cy='15' r='1.1' fill='%235eead4' opacity='0.78'/%3E%3Ccircle cx='58' cy='8' r='1.4' fill='%23ffffff' opacity='0.9'/%3E%3Ccircle cx='81' cy='16' r='1' fill='%23bae6fd' opacity='0.75'/%3E%3C/svg%3E");
+  background-size: 96px 22px;
   background-repeat: repeat-x;
-  animation: cosmicEffortFlowRTL var(--effort-speed, 1.6s) steps(16, end) infinite;
+  animation: cosmicEffortFlowRTL var(--effort-speed, 4.2s) linear infinite;
 }
 
 .cosmic-effort-pixels-fast {
   width: 512px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='22' shape-rendering='crispEdges'%3E%3Crect x='3' y='10' width='3' height='3' fill='%23ffffff'/%3E%3Crect x='12' y='4' width='4' height='4' fill='%232dd4bf'/%3E%3Crect x='20' y='15' width='3' height='3' fill='%23bae6fd'/%3E%3Crect x='27' y='7' width='3' height='3' fill='%2338bdf8'/%3E%3C/svg%3E");
-  background-size: 32px 22px;
+  opacity: 0.7;
+  filter: blur(0.4px);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='22'%3E%3Ccircle cx='9' cy='13' r='1' fill='%23ffffff' opacity='0.85'/%3E%3Ccircle cx='29' cy='5' r='1.2' fill='%23bae6fd' opacity='0.75'/%3E%3Ccircle cx='49' cy='11' r='0.9' fill='%235eead4' opacity='0.8'/%3E%3C/svg%3E");
+  background-size: 64px 22px;
   background-repeat: repeat-x;
-  animation: cosmicEffortFlowFastRTL calc(var(--effort-speed, 1.6s) * 0.62) steps(14, end) infinite;
+  animation: cosmicEffortFlowFastRTL calc(var(--effort-speed, 4.2s) * 0.68) linear infinite;
 }
 
 .cosmic-effort-fill.is-off .cosmic-effort-pixel-grid,
+.cosmic-effort-fill.is-off .cosmic-effort-particles-mask,
 .cosmic-effort-fill.is-off .cosmic-effort-pixels,
 .cosmic-effort-fill.is-off .cosmic-effort-pixels-fast {
   opacity: 0;
