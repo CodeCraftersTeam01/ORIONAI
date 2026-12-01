@@ -5,6 +5,14 @@ import React, { useState, useEffect, useMemo } from 'react';
  * Begins with a clear initial indicator, then smoothly transitions into varied reasoning steps.
  */
 const PHRASE_COLLECTIONS = {
+  orion_ultra: [
+    'Ultra reasoning...',
+    'Membedah arsitektur & prinsip dasar (first-principles)...',
+    'Mengeksplorasi alternatif & trade-off jangka panjang...',
+    'Menguji edge cases & ketahanan desain sistem...',
+    'Menyintesis penalaran mendalam multi-tahap...',
+    'Memvalidasi presisi solusi siap-produksi...',
+  ],
   orion_high: [
     'Thinking deeply...',
     'Membedah prinsip dasar (first-principles)...',
@@ -56,6 +64,7 @@ export default function ThinkingIndicator({ model = 'orion::orion', reasoningTie
     const clean = (typeof model === 'string' && model.includes('::') ? model.split('::')[1] : model || '').toLowerCase();
     if (clean.startsWith('agnes')) return PHRASE_COLLECTIONS.agnes;
     if (clean.startsWith('nemotron')) return PHRASE_COLLECTIONS['nemotron-3'];
+    if (reasoningTier === 'ultra') return PHRASE_COLLECTIONS.orion_ultra;
     if (reasoningTier === 'high') return PHRASE_COLLECTIONS.orion_high;
     if (reasoningTier === 'low') return PHRASE_COLLECTIONS.orion_low;
     return PHRASE_COLLECTIONS.orion_medium;

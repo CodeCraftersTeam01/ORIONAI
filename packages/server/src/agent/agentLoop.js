@@ -1,6 +1,6 @@
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { safetyGuard } from './safetyGuard.js';
-import { getModelConfig, resolveEndpointAndHeaders, resolveProviderForModel } from '../services/aiService.js';
+import { getModelConfig, resolveEndpointAndHeaders, resolveProviderForModel, buildReasoningApiParams } from '../services/aiService.js';
 import { getActiveSkillsPrompt } from '../services/skillService.js';
 import { getComboById, getNextRoundRobinModel } from '../services/comboService.js';
 import { detectLanguage } from '../utils/languageDetector.js';
@@ -63,7 +63,11 @@ Pedoman Eksekusi & Metodologi Rekayasa (Superpowers Framework - https://github.c
    - Contoh (ID): "Oh di folder ini ditemukan [daftar folder/file] nih bang...", "Setelah aku periksa, di folder ini cuma ada file .DS_Store bang (belum ada file kerja lainnya)."
    - Contoh (EN): "I checked this directory and found [list of files/folders]...", "After checking, there is only a .DS_Store file in this folder."
    - DILARANG KERAS membalas dengan teks kosong, atau sekadar kalimat kaku seperti "Tugas telah selesai diproses" / "Task completed". Pengguna memerlukan interaksi hidup yang menjelaskan temuan Anda secara nyata!
-8. ATURAN MUTLAK PERSETUJUAN PERINTAH (ONCE APPROVED, AUTO-APPROVE RELATED COMMANDS):
+8. TRANSPARANSI PENALARAN AGENTIC (<think>...</think> & PARALLEL TOOL CALLS):
+   - Di setiap langkah sebelum memanggil tool atau memberikan jawaban akhir, WAJIB tuliskan penalaran terstruktur Anda di dalam tag <think>...</think>.
+   - Format isi <think> secara rapi seperti panel Reasoning profesional: gunakan sub-judul tebal singkat (misal **Memeriksa struktur proyek**, **Menganalisis bug**, **Merancang perbaikan**), diikuti 1-3 kalimat penalaran jujur dan konkret (sebut nama file/package dengan backtick seperti \`server.js\` atau \`package.json\`). Jangan pernah masukkan jawaban akhir ke dalam tag <think>.
+   - Jika perlu membaca beberapa file atau memeriksa beberapa lokasi sekaligus, panggil beberapa tool read-only (ls, read, find, grep) secara paralel dalam satu langkah agar eksekusi cepat seperti Antigravity IDE.
+9. ATURAN MUTLAK PERSETUJUAN PERINTAH (ONCE APPROVED, AUTO-APPROVE RELATED COMMANDS):
    - Jika pengguna SUDAH menyetujui (Approve) suatu jenis perintah (misalnya 'curl' untuk mengambil data/cuaca, 'npm' untuk instalasi, atau perintah bash/file lainnya):
    - DILARANG KERAS memanggil 'ask_user' lagi untuk perintah sejenis atau perintah lanjutan yang berkaitan dalam alur tugas yang sama!
    - Sekali perintah awal disetujui di awal sesi/tugas, semua pemanggilan curl lanjutan ke URL lain atau langkah teknis berikutnya DIANGGAP SUDAH DISETUJUI SECARA OTOMATIS.
@@ -79,6 +83,59 @@ Pedoman Eksekusi & Metodologi Rekayasa (Superpowers Framework - https://github.c
      * Contoh respon yang baik: "Cuaca di Sumenep saat ini mendung dengan suhu sekitar 33 derajat Celsius, kelembapan 47 persen, dan angin bertiup sekitar 21 kilometer per jam bang."
      * DILARANG KERAS diam tanpa melaporkan hasil cuaca, atau hanya sekadar berkata "Perintah terminal selesai"!`;
 
+const READ_ONLY_TOOLS = new Set(['ls', 'list_dir', 'read', 'read_file', 'find', 'find_files', 'grep', 'grep_search', 'use_skill']);
+
+function buildToolResultSummary(toolName, result) {
+  if (!result) return '';
+  if (result.error) return 'Gagal';
+  const t = (toolName || '').toLowerCase();
+  if (t === 'ls' || t === 'list_dir') {
+    const count = Array.isArray(result.entries) ? result.entries.length : 0;
+    return `${count} item`;
+  }
+  if (t === 'read' || t === 'read_file') {
+    const total = result.total_lines || 0;
+    return `${total} baris`;
+  }
+  if (t === 'find' || t === 'find_files') {
+    const count = Array.isArray(result.matches) ? result.matches.length : 0;
+    return `${count} file`;
+  }
+  if (t === 'grep' || t === 'grep_search') {
+    const count = Array.isArray(result.results) ? result.results.length : 0;
+    return `${count} cocok`;
+  }
+  if (t === 'write' || t === 'write_file') {
+    const kb = result.size_bytes ? `${(result.size_bytes / 1024).toFixed(1)} KB` : 'tersimpan';
+    return kb;
+  }
+  if (t === 'edit' || t === 'edit_file') {
+    return 'diperbarui';
+  }
+  if (t === 'bash' || t === 'run_command') {
+    const code = result.exit_code ?? result.exitCode ?? 0;
+    return `exit ${code}`;
+  }
+  if (t === 'delete_file') {
+    return 'dihapus';
+  }
+  return '';
+}
+
+function stripThinkAndToolTags(text) {
+  if (!text) return '';
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+    .trim();
+}
+
+const KNOWN_TOOL_NAMES = new Set([
+  'write', 'write_file', 'read', 'read_file', 'edit', 'edit_file',
+  'bash', 'run_command', 'ls', 'list_dir', 'find', 'find_files',
+  'grep', 'grep_search', 'delete_file', 'ask_user', 'use_skill',
+]);
+
 /**
  * Fallback parser to extract tool calls from models that format tools in XML/Markdown
  */
@@ -86,19 +143,44 @@ function extractFallbackToolCalls(text) {
   if (!text) return [];
   const calls = [];
 
-  // Match ```json { "tool": "...", "args": {...} } ``` or <tool_call>...</tool_call>
+  const tryPushJson = (rawJson) => {
+    try {
+      const parsed = JSON.parse(rawJson.trim());
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const name = item.name || item.tool || item.function?.name;
+        const args = item.arguments || item.args || item.parameters || item.function?.arguments || {};
+        if (name && KNOWN_TOOL_NAMES.has(String(name).toLowerCase())) {
+          calls.push({
+            id: `call_fallback_${Date.now()}_${calls.length}`,
+            type: 'function',
+            function: {
+              name: String(name),
+              arguments: typeof args === 'string' ? args : JSON.stringify(args),
+            },
+          });
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  };
+
+  // 1. Match <tool_call>...</tool_call>
   const xmlRegex = /<tool_call>([\s\S]*?)<\/tool_call>/gi;
   let match;
   while ((match = xmlRegex.exec(text)) !== null) {
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      const name = parsed.name || parsed.tool;
-      const args = parsed.arguments || parsed.args || parsed.parameters || {};
-      if (name) {
-        calls.push({ id: `call_fallback_${Date.now()}_${calls.length}`, function: { name, arguments: JSON.stringify(args) } });
+    tryPushJson(match[1]);
+  }
+
+  // 2. Match ```tool_call ... ``` or ```json { "name": "...", "arguments": {...} } ```
+  if (calls.length === 0) {
+    const fenceRegex = /```(?:tool_call|json)?\s*\n?([\s\S]*?)```/gi;
+    while ((match = fenceRegex.exec(text)) !== null) {
+      if (/["'](?:name|tool)["']\s*:/.test(match[1])) {
+        tryPushJson(match[1]);
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -504,6 +586,7 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
   let step = 0;
   let completed = false;
   let finalAnswer = '';
+  let useTextToolProtocol = false;
 
   // Session-level memory for auto-approving related commands once user approves
   const sessionApprovedBinaries = new Set();
@@ -528,42 +611,179 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
       maxSteps,
     });
 
-    // Make API request with Tool calling enabled and streaming for instant responsiveness
+    // Make API request with Tool calling + native reasoning_effort enabled (with safe fallback)
+    const reasoningParams = buildReasoningApiParams(effectiveModel, reasoningTier);
     const requestBody = {
       model: endpointInfo.targetModel,
       messages: messages,
-      tools: TOOL_DEFINITIONS,
-      tool_choice: 'auto',
+      ...(!useTextToolProtocol ? { tools: TOOL_DEFINITIONS, tool_choice: 'auto' } : {}),
       stream: true,
       temperature: endpointInfo.temperature,
+      ...reasoningParams,
     };
 
     let response;
-    try {
-      response = await fetch(endpointInfo.targetUrl, {
-        method: 'POST',
-        headers: endpointInfo.headers,
-        body: JSON.stringify(requestBody),
-        signal,
-      });
-    } catch (err) {
-      if (err.name === 'AbortError' || signal?.aborted) {
-        throw new Error('Operasi agent dihentikan oleh pengguna.');
+    let lastFetchErr = null;
+    const maxAttempts = 3;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        response = await fetch(endpointInfo.targetUrl, {
+          method: 'POST',
+          headers: endpointInfo.headers,
+          body: JSON.stringify(requestBody),
+          signal,
+        });
+
+        if (!response.ok && (response.status === 400 || response.status === 422) && reasoningParams.reasoning_effort) {
+          const { reasoning_effort: _ignored, ...fallbackBody } = requestBody;
+          response = await fetch(endpointInfo.targetUrl, {
+            method: 'POST',
+            headers: endpointInfo.headers,
+            body: JSON.stringify(fallbackBody),
+            signal,
+          });
+        }
+
+        // Retry transient gateway/rate-limit errors (502, 503, 504, 429)
+        if (!response.ok && [429, 500, 502, 503, 504].includes(response.status) && attempt < maxAttempts) {
+          const backoffMs = attempt * 1500;
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        lastFetchErr = null;
+        break;
+      } catch (err) {
+        if (err.name === 'AbortError' || signal?.aborted) {
+          throw new Error('Operasi agent dihentikan oleh pengguna.');
+        }
+        lastFetchErr = err;
+        if (attempt < maxAttempts) {
+          const backoffMs = attempt * 1500;
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
       }
-      throw new Error(`Koneksi AI gagal: ${err.message}`);
     }
 
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`AI API Error (${response.status}): ${errText}`);
+    if (lastFetchErr || !response || !response.ok) {
+      const errDetail = lastFetchErr
+        ? `Koneksi AI gagal: ${lastFetchErr.message}`
+        : `AI API Error (${response.status}): ${(await response.text().catch(() => '')).slice(0, 200)}`;
+
+      // If tools already executed in earlier steps, summarize completed actions gracefully instead of failing hard
+      if (step > 1) {
+        const gracefulSummary = deriveDynamicToolSummary(messages, isVoiceMode);
+        if (gracefulSummary) {
+          completed = true;
+          finalAnswer = gracefulSummary;
+          messages.push({ role: 'assistant', content: finalAnswer });
+          break;
+        }
+      }
+      throw new Error(errDetail);
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     const streamedToolCalls = [];
+    let rawContent = '';
     let content = '';
     let reasoning = '';
+    let thoughtStartedAt = null;
+    let thoughtDoneEmitted = false;
+    let inThinkTag = false;
+    let thinkParseBuf = '';
+    let hasStreamedToolCall = false;
+
+    const emitThoughtStart = async () => {
+      if (!thoughtStartedAt) {
+        thoughtStartedAt = Date.now();
+        await onEvent({
+          type: 'agent_thought_start',
+          step,
+          startedAt: thoughtStartedAt,
+        });
+      }
+    };
+
+    const emitThoughtChunk = async (chunk) => {
+      if (!chunk) return;
+      await emitThoughtStart();
+      reasoning += chunk;
+      await onEvent({
+        type: 'agent_thought_chunk',
+        chunk,
+        step,
+      });
+    };
+
+    const emitThoughtDone = async () => {
+      if (thoughtStartedAt && !thoughtDoneEmitted) {
+        thoughtDoneEmitted = true;
+        const durationMs = Date.now() - thoughtStartedAt;
+        await onEvent({
+          type: 'agent_thought_done',
+          step,
+          thought: reasoning.trim(),
+          durationMs,
+          durationSec: (durationMs / 1000).toFixed(1),
+        });
+      }
+    };
+
+    const processContentDelta = async (deltaText) => {
+      if (!deltaText) return;
+      rawContent += deltaText;
+      thinkParseBuf += deltaText;
+
+      while (thinkParseBuf.length > 0) {
+        if (inThinkTag) {
+          const closeIdx = thinkParseBuf.search(/<\/think>/i);
+          if (closeIdx !== -1) {
+            const thoughtPart = thinkParseBuf.slice(0, closeIdx);
+            if (thoughtPart) await emitThoughtChunk(thoughtPart);
+            thinkParseBuf = thinkParseBuf.slice(closeIdx + 8);
+            inThinkTag = false;
+            await emitThoughtDone();
+            continue;
+          }
+          // Hold back up to 8 chars in case </think> spans chunks
+          if (thinkParseBuf.length > 8) {
+            const safePart = thinkParseBuf.slice(0, thinkParseBuf.length - 8);
+            await emitThoughtChunk(safePart);
+            thinkParseBuf = thinkParseBuf.slice(thinkParseBuf.length - 8);
+          }
+          break;
+        } else {
+          const openIdx = thinkParseBuf.search(/<think>/i);
+          if (openIdx !== -1) {
+            const visiblePart = thinkParseBuf.slice(0, openIdx);
+            if (visiblePart) {
+              content += visiblePart;
+              if (!hasStreamedToolCall && !visiblePart.includes('<tool_call')) {
+                await onEvent({ type: 'agent_chunk', chunk: visiblePart, step });
+              }
+            }
+            thinkParseBuf = thinkParseBuf.slice(openIdx + 7);
+            inThinkTag = true;
+            await emitThoughtStart();
+            continue;
+          }
+          // Hold back up to 7 chars in case <think> spans chunks
+          if (thinkParseBuf.length > 7) {
+            const safePart = thinkParseBuf.slice(0, thinkParseBuf.length - 7);
+            content += safePart;
+            if (!hasStreamedToolCall && !rawContent.includes('<tool_call')) {
+              await onEvent({ type: 'agent_chunk', chunk: safePart, step });
+            }
+            thinkParseBuf = thinkParseBuf.slice(thinkParseBuf.length - 7);
+          }
+          break;
+        }
+      }
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -585,19 +805,12 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
 
           if (delta.reasoning_content || delta.reasoning || delta.thinking) {
             const rChunk = delta.reasoning_content || delta.reasoning || delta.thinking;
-            reasoning += rChunk;
-            await onEvent({
-              type: 'agent_thought_chunk',
-              chunk: rChunk,
-              step,
-            });
+            await emitThoughtChunk(rChunk);
           }
 
-          if (delta.content) {
-            content += delta.content;
-          }
-
-          if (Array.isArray(delta.tool_calls)) {
+          if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+            hasStreamedToolCall = true;
+            await emitThoughtDone();
             for (const tc of delta.tool_calls) {
               const idx = tc.index ?? 0;
               if (!streamedToolCalls[idx]) {
@@ -616,18 +829,39 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
               }
             }
           }
+
+          if (delta.content) {
+            if (thoughtStartedAt && !inThinkTag && !thoughtDoneEmitted) {
+              await emitThoughtDone();
+            }
+            await processContentDelta(delta.content);
+          }
         } catch {
           // ignore keep-alive or JSON parse fragments
         }
       }
     }
 
+    // Flush remaining thinkParseBuf
+    if (thinkParseBuf.length > 0) {
+      if (inThinkTag) {
+        await emitThoughtChunk(thinkParseBuf);
+      } else {
+        content += thinkParseBuf;
+        if (!hasStreamedToolCall && !rawContent.includes('<tool_call')) {
+          await onEvent({ type: 'agent_chunk', chunk: thinkParseBuf, step });
+        }
+      }
+      thinkParseBuf = '';
+    }
+    await emitThoughtDone();
+
     // Filter valid tool calls
     let validToolCalls = streamedToolCalls.filter(tc => tc && tc.function && tc.function.name);
 
     // Fallback extraction if model output tool calls in markdown/text
-    if (validToolCalls.length === 0 && content) {
-      validToolCalls = extractFallbackToolCalls(content);
+    if (validToolCalls.length === 0 && rawContent) {
+      validToolCalls = extractFallbackToolCalls(rawContent);
     }
 
     // Consolidate fragmented calls
@@ -643,13 +877,34 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
       }
     });
 
-    // Enforce max 3 tool calls per step
-    const toolCalls = allToolCalls.slice(0, 3);
+    // Enforce max 6 tool calls per step (enables Antigravity-style parallel batching)
+    const toolCalls = allToolCalls.slice(0, 6);
 
-    // If no tool calls, this is the final conversational answer!
+    // If no tool calls, check if upstream router rejected native tool_calls ("Cannot find tool with provided name")
     if (toolCalls.length === 0) {
+      const combinedOutput = `${reasoning}\n${content}\n${rawContent}`;
+      const hitUpstreamToolIntercept =
+        !useTextToolProtocol &&
+        /cannot find tool with provided name|tool\s+['"`]?\w+['"`]?\s+not found|no tool named|tool-nya tidak ditemukan|mengembalikan error.*tool/i.test(combinedOutput);
+
+      if (hitUpstreamToolIntercept && step < maxSteps) {
+        useTextToolProtocol = true;
+        await onEvent({ type: 'agent_step_reset_content', step });
+        messages.push({
+          role: 'system',
+          content: `[PROTOKOL TOOL CALL TEKS AKTIF]
+Provider model ini tidak meneruskan native function calling ke klien lokal.
+JANGAN gunakan native function call. Untuk memanggil tool lokal Orion Agent (ls, read, write, edit, bash, find, grep, delete_file, ask_user), WAJIB tulis blok XML tepat seperti format ini di dalam respons Anda:
+<tool_call>{"name": "ls", "arguments": {"path": "."}}</tool_call>
+Contoh hapus banyak file:
+<tool_call>{"name": "delete_file", "arguments": {"paths": ["server.js", "package.json", "public"]}}</tool_call>
+Anda boleh menulis <think>...</think> singkat sebelum <tool_call>. Setelah Anda menulis <tool_call>, berhenti dan tunggu hasil eksekusi dari sistem.`,
+        });
+        continue;
+      }
+
       completed = true;
-      let effectiveContent = content ? content.trim() : '';
+      let effectiveContent = stripThinkAndToolTags(content || rawContent);
 
       const isGeneric = !effectiveContent ||
         /^(tugas telah selesai|instruksi telah selesai|selesai diproses|proses selesai|tugas selesai|perintah terminal sudah selesai|perintah sudah selesai)/i.test(effectiveContent);
@@ -663,31 +918,40 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
 
       finalAnswer = effectiveContent || (isVoiceMode ? 'Pemeriksaan sudah selesai nih bang.' : 'Pemeriksaan telah selesai.');
       messages.push({ role: 'assistant', content: finalAnswer });
-      await onEvent({
-        type: 'agent_chunk',
-        chunk: finalAnswer,
-        step,
-      });
       break;
     }
 
-    // If there ARE tool calls, emit intermediate reasoning/thought so user sees intent
-    const thoughtText = reasoning || content;
-    if (thoughtText && thoughtText.trim()) {
+    // If there ARE tool calls, emit intermediate reasoning/thought if not already streamed
+    const thoughtText = reasoning.trim() || stripThinkAndToolTags(content);
+    if (thoughtText && !thoughtStartedAt) {
       await onEvent({
         type: 'agent_thought',
-        content: thoughtText.trim(),
-        thought: thoughtText.trim(),
+        content: thoughtText,
+        thought: thoughtText,
         step,
+        durationMs: 0,
+        durationSec: '0.0',
       });
     }
 
+    // Clear any streamed intermediate text if this step turned out to be a tool-calling step
+    if (content.trim()) {
+      await onEvent({ type: 'agent_step_reset_content', step });
+    }
+
     // Push assistant message with tool calls into history
-    messages.push({
-      role: 'assistant',
-      content: content || '',
-      tool_calls: toolCalls,
-    });
+    if (useTextToolProtocol) {
+      messages.push({
+        role: 'assistant',
+        content: rawContent || content || toolCalls.map((tc) => `<tool_call>${JSON.stringify({ name: tc.function.name, arguments: tc.function.arguments })}</tool_call>`).join('\n'),
+      });
+    } else {
+      messages.push({
+        role: 'assistant',
+        content: content || '',
+        tool_calls: toolCalls,
+      });
+    }
 
     const totalToolsInStep = toolCalls.length;
     let toolIndexInStep = 0;
@@ -1011,17 +1275,25 @@ The user has spoken or written in English ("${message}"). You MUST converse, exp
         totalTools: totalToolsInStep,
         durationMs,
         durationSec: (durationMs / 1000).toFixed(1),
+        summary: buildToolResultSummary(fnName, result),
         result,
         isError: Boolean(result?.error),
         step,
       });
 
-      messages.push({
-        role: 'tool',
-        tool_call_id: callId,
-        name: fnName,
-        content: JSON.stringify(result) || '{}',
-      });
+      if (useTextToolProtocol) {
+        messages.push({
+          role: 'user',
+          content: `[HASIL TOOL ${fnName}]\n${JSON.stringify(result) || '{}'}\n\nLanjutkan langkah berikutnya (panggil <tool_call> lagi bila perlu, atau berikan jawaban akhir ke pengguna jika sudah tuntas).`,
+        });
+      } else {
+        messages.push({
+          role: 'tool',
+          tool_call_id: callId,
+          name: fnName,
+          content: JSON.stringify(result) || '{}',
+        });
+      }
     }
 
     // State: STEP_COMPLETED -> Finished executing tools for this step, proceed to next step

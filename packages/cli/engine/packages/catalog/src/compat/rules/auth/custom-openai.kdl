@@ -1,0 +1,5 @@
+auth "custom-openai" {
+	name "Custom OpenAI-Compatible"
+	connected-name "Custom OpenAI"
+	login "custom" hook="custom-openai"
+}

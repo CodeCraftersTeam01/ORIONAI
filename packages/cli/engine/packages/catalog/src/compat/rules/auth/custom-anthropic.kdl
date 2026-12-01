@@ -1,0 +1,5 @@
+auth "custom-anthropic" {
+	name "Custom Anthropic-Compatible"
+	connected-name "Custom Anthropic"
+	login "custom" hook="custom-anthropic"
+}

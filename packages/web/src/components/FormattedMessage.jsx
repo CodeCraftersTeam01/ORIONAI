@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Copy, Check } from 'lucide-react';
 import katex from 'katex';
 import MermaidBlock, { tryConvertAsciiToMermaid } from './MermaidBlock';
+import ThoughtBlock from './ThoughtBlock';
 
 function MathBlock({ formula }) {
   try {
@@ -492,8 +493,28 @@ function FormattedMessage({ content, isStreaming = false }) {
 
   // 1. Normalize code boundaries:
   // - Separate code block if glued to preceding text (e.g. coba:```html -> coba:\n\n```html)
+  // 0. Extract inline <think>...</think> blocks (supports both closed and actively streaming unclosed tags)
+  const extractedThoughts = [];
+  let contentWithoutThink = content;
+  const closedThinkRegex = /<think>([\s\S]*?)<\/think>/gi;
+  contentWithoutThink = contentWithoutThink.replace(closedThinkRegex, (_, inner) => {
+    if (inner && inner.trim()) {
+      extractedThoughts.push({ text: inner.trim(), isStreaming: false });
+    }
+    return '';
+  });
+  const unclosedThinkMatch = contentWithoutThink.match(/<think>([\s\S]*)$/i);
+  if (unclosedThinkMatch) {
+    extractedThoughts.push({
+      text: (unclosedThinkMatch[1] || '').trim(),
+      isStreaming: Boolean(isStreaming),
+    });
+    contentWithoutThink = contentWithoutThink.slice(0, unclosedThinkMatch.index);
+  }
+  contentWithoutThink = contentWithoutThink.trim();
+
   // - Ensure newline after ```<lang> only when directly glued (NEVER split language names!)
-  let normalizedContent = content
+  let normalizedContent = contentWithoutThink
     .replace(/([^\s\n])(```)/g, '$1\n\n$2')
     .replace(
       /(```(html|css|javascript|js|json|mermaid|python|sql|bash|sh|ts|typescript|xml|yaml|yml))([a-zA-Z<\{\$\!])/gi,
@@ -885,6 +906,17 @@ function getTableAlignments(line) {
 
   return (
     <div className={`formatted-message-wrapper ${isStreaming ? 'is-streaming' : ''}`}>
+      {extractedThoughts.length > 0 && (
+        <div className="inline-thoughts-stack">
+          {extractedThoughts.map((th, idx) => (
+            <ThoughtBlock
+              key={`inline-think-${idx}`}
+              thought={th.text}
+              isStreaming={th.isStreaming}
+            />
+          ))}
+        </div>
+      )}
       {parts.map((part, index) => {
         const isLastPart = index === parts.length - 1;
         if (part.type === 'code') {

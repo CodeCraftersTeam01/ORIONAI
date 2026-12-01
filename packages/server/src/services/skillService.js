@@ -11,6 +11,10 @@ const __dirname = path.dirname(__filename);
 const SERVER_DATA_DIR = path.resolve(__dirname, '../../data');
 const SKILLS_DIR = path.join(SERVER_DATA_DIR, 'skills');
 const STATE_FILE = path.join(SERVER_DATA_DIR, 'skills_state.json');
+// Orion CLI skills directory (~/.orion-cli/agent/skills)
+const CLI_SKILLS_DIR = path.join(os.homedir(), '.orion-cli', 'agent', 'skills');
+
+let cliSkillsInitialized = false;
 
 // Ensure storage directories exist
 function ensureDirs() {
@@ -19,6 +23,72 @@ function ensureDirs() {
   }
   if (!fs.existsSync(SKILLS_DIR)) {
     fs.mkdirSync(SKILLS_DIR, { recursive: true });
+  }
+}
+
+function ensureCliSkillsDir() {
+  if (!fs.existsSync(CLI_SKILLS_DIR)) {
+    fs.mkdirSync(CLI_SKILLS_DIR, { recursive: true });
+  }
+}
+
+/**
+ * Mirror a browser-installed skill folder into Orion CLI (~/.orion-cli/agent/skills/<id>).
+ */
+export function syncSkillToCli(skillId, sourceFolder) {
+  const cleanId = String(skillId || '').toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  if (!cleanId || !sourceFolder || !fs.existsSync(sourceFolder)) return false;
+  try {
+    ensureCliSkillsDir();
+    const targetDir = path.join(CLI_SKILLS_DIR, cleanId);
+    if (path.resolve(sourceFolder) === path.resolve(targetDir)) return true;
+    fs.cpSync(sourceFolder, targetDir, { recursive: true, force: true });
+    return true;
+  } catch (err) {
+    logger.warn(`Gagal sync skill '${cleanId}' ke CLI: ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * Remove a skill from Orion CLI skills directory when disabled or deleted.
+ */
+export function removeSkillFromCli(skillId) {
+  const cleanId = String(skillId || '').toLowerCase().trim();
+  if (!cleanId) return false;
+  const targetDir = path.join(CLI_SKILLS_DIR, cleanId);
+  try {
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      return true;
+    }
+  } catch (err) {
+    logger.warn(`Gagal hapus skill '${cleanId}' dari CLI: ${err.message}`);
+  }
+  return false;
+}
+
+/**
+ * Mirror all currently enabled browser skills to Orion CLI on startup/first read.
+ */
+export function syncAllEnabledSkillsToCli() {
+  ensureDirs();
+  const state = loadState();
+  const disabledSet = new Set((state.disabled || []).map((id) => String(id).toLowerCase()));
+  if (!fs.existsSync(SKILLS_DIR)) return;
+  try {
+    const entries = fs.readdirSync(SKILLS_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const skillId = entry.name.toLowerCase();
+      if (disabledSet.has(skillId)) continue;
+      const folder = path.join(SKILLS_DIR, entry.name);
+      if (fs.existsSync(path.join(folder, 'SKILL.md'))) {
+        syncSkillToCli(skillId, folder);
+      }
+    }
+  } catch (err) {
+    logger.warn(`Gagal mirror skills browser ke CLI: ${err.message}`);
   }
 }
 
@@ -289,11 +359,16 @@ export function extractCommandsFromContent(content = '', skill = {}) {
  */
 export async function getInstalledSkills(workspacePath = null) {
   ensureDirs();
+  if (!cliSkillsInitialized) {
+    cliSkillsInitialized = true;
+    syncAllEnabledSkillsToCli();
+  }
   const state = loadState();
   const disabledSet = new Set(state.disabled || []);
 
   const searchRoots = [
     { root: SKILLS_DIR, source: 'orion', defaultPlatform: 'universal' },
+    { root: CLI_SKILLS_DIR, source: 'orion_cli', defaultPlatform: 'universal' },
     { root: path.join(os.homedir(), '.gemini/config/skills'), source: 'gemini_global', defaultPlatform: 'gemini' },
     { root: path.join(os.homedir(), '.claude/skills'), source: 'claude_global', defaultPlatform: 'claude' },
     { root: path.join(os.homedir(), '.hermes/skills'), source: 'hermes_global', defaultPlatform: 'hermes' },
@@ -475,8 +550,13 @@ export async function toggleSkill(skillId, enabled) {
   const cleanId = skillId.toLowerCase().trim();
   if (enabled) {
     disabledSet.delete(cleanId);
+    const localFolder = path.join(SKILLS_DIR, cleanId);
+    if (fs.existsSync(localFolder)) {
+      syncSkillToCli(cleanId, localFolder);
+    }
   } else {
     disabledSet.add(cleanId);
+    removeSkillFromCli(cleanId);
   }
 
   state.disabled = Array.from(disabledSet);
@@ -566,11 +646,12 @@ export async function installSkill({
     }
   }
 
-  // Automatically enable new skill
+  // Automatically enable new skill and sync to Orion CLI (~/.orion-cli/agent/skills)
   await toggleSkill(cleanId, true);
+  syncSkillToCli(cleanId, targetFolder);
 
-  logger.info(`Skill '${cleanId}' berhasil diinstal ke ${targetFolder}`);
-  return { id: cleanId, folder: targetFolder, file: skillFile };
+  logger.info(`Skill '${cleanId}' berhasil diinstal ke ${targetFolder} (dan tersinkron ke CLI)`);
+  return { id: cleanId, folder: targetFolder, file: skillFile, cliFolder: path.join(CLI_SKILLS_DIR, cleanId) };
 }
 
 /**
@@ -640,6 +721,9 @@ export async function updateSkill(skillId) {
 
   const rawText = await resp.text();
   fs.writeFileSync(details.filePath, rawText, 'utf8');
+  if (details.enabled !== false && details.folderPath) {
+    syncSkillToCli(skillId, details.folderPath);
+  }
   logger.info(`Skill '${skillId}' berhasil diperbarui.`);
   return { id: skillId, updated: true, timestamp: new Date().toISOString() };
 }
@@ -672,14 +756,25 @@ export async function deleteSkill(skillId) {
   ensureDirs();
   const cleanId = skillId.toLowerCase().trim();
   const targetFolder = path.join(SKILLS_DIR, cleanId);
+  const cliFolder = path.join(CLI_SKILLS_DIR, cleanId);
 
+  let deletedAny = false;
   if (fs.existsSync(targetFolder)) {
     fs.rmSync(targetFolder, { recursive: true, force: true });
+    deletedAny = true;
     logger.info(`Skill '${cleanId}' berhasil dihapus dari ${targetFolder}`);
+  }
+  if (fs.existsSync(cliFolder)) {
+    fs.rmSync(cliFolder, { recursive: true, force: true });
+    deletedAny = true;
+    logger.info(`Skill '${cleanId}' berhasil dihapus dari CLI (${cliFolder})`);
+  }
+
+  if (deletedAny) {
     return { id: cleanId, deleted: true };
   }
 
-  throw new Error(`Skill internal '${cleanId}' tidak ditemukan di ${SKILLS_DIR}. Skill global sistem tidak dapat dihapus lewat API ini.`);
+  throw new Error(`Skill '${cleanId}' tidak ditemukan di ${SKILLS_DIR} atau ${CLI_SKILLS_DIR}. Skill global sistem tidak dapat dihapus lewat API ini.`);
 }
 
 const HUB_CACHE_FILE = path.join(SERVER_DATA_DIR, 'hub_catalog_cache.json');

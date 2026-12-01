@@ -1,0 +1,251 @@
+import { afterAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ImageContent, ProviderPayload } from "@oh-my-pi/pi-ai";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+
+function assistant(content: AssistantMessage["content"], overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: 2,
+		...overrides,
+	};
+}
+
+async function flushed(session: SessionManager): Promise<string> {
+	await session.flush();
+	const file = session.getSessionFile();
+	if (!file) throw new Error("Expected persisted session file");
+	return file;
+}
+
+async function reload(session: SessionManager): Promise<SessionManager> {
+	const file = await flushed(session);
+	await session.close();
+	return SessionManager.open(file);
+}
+
+function message<R extends AgentMessage["role"]>(session: SessionManager, role: R): Extract<AgentMessage, { role: R }> {
+	const entry = session.getEntries().find(item => item.type === "message" && item.message.role === role);
+	if (entry?.type !== "message") throw new Error(`Expected ${role} message`);
+	return entry.message as Extract<AgentMessage, { role: R }>;
+}
+
+const blobFile = (bytes: Buffer) => Bun.file(path.join(getBlobsDir(), new Bun.SHA256().update(bytes).digest("hex")));
+
+describe("SessionManager signature persistence", () => {
+	const tempDir = TempDir.createSync("@pi-session-signature-persistence-");
+	afterAll(() => tempDir.removeSync());
+	const oversized = "W".repeat(600_000);
+	const serverTool = (block: object) =>
+		({ type: "anthropicServerTool", block }) as AssistantMessage["content"][number];
+
+	it("externalizes provider image data URLs and restores preserved history payloads across reload", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		const imageUrl = `data:image/png;base64,${"a".repeat(600_000)}`;
+		const providerPayload: ProviderPayload = {
+			type: "openaiResponsesHistory",
+			provider: "openai-codex",
+			items: [
+				{ type: "message", role: "user", content: [{ type: "input_image", detail: "auto", image_url: imageUrl }] },
+			],
+		};
+		session.appendMessage({ role: "user", content: "look at this", providerPayload, timestamp: 1 });
+		session.appendMessage(assistant([{ type: "text", text: "done" }], { provider: "openai-codex" }));
+		await session.flush();
+
+		expect(await blobFile(Buffer.from(imageUrl, "utf8")).text()).toBe(imageUrl);
+		const reloaded = await reload(session);
+		expect(message(reloaded, "user").providerPayload).toEqual(providerPayload);
+	});
+
+	it("externalizes and restores tool result image blocks across reload", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		const image = (seed: string): ImageContent => ({
+			type: "image",
+			data: Buffer.from(seed.repeat(100)).toString("base64"),
+			mimeType: "image/png",
+		});
+		const contentImage = image("read-image-payload");
+		const detailImage = image("eval-detail-image-payload");
+		session.appendMessage(
+			assistant([{ type: "toolCall", id: "tool_image", name: "eval", arguments: {} }], { stopReason: "toolUse" }),
+		);
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: "tool_image",
+			toolName: "eval",
+			content: [{ type: "text", text: "displayed image" }, contentImage],
+			details: { images: [detailImage] },
+			isError: false,
+			timestamp: 3,
+		});
+
+		const rawSession = await fs.readFile(await flushed(session), "utf8");
+		for (const { data } of [contentImage, detailImage]) {
+			expect(rawSession).not.toContain(data);
+			expect(await blobFile(Buffer.from(data, "base64")).exists()).toBe(true);
+		}
+		const toolResult = message(await reload(session), "toolResult");
+		expect(toolResult.content).toEqual([{ type: "text", text: "displayed image" }, contentImage]);
+		expect(toolResult.details).toEqual({ images: [detailImage] });
+	});
+
+	// GitHub Copilot rejects replayed assistant-side native history on a warmed session; openai-codex
+	// keeps it so encrypted reasoning stays recoverable for native-history replay / remote compaction.
+	it.each([
+		["strips Copilot", "openai-responses", "github-copilot", false],
+		["keeps openai-codex", "openai-codex-responses", "openai-codex", true],
+	] as const)(
+		"%s replay payload, dropping the duplicated reasoning signature",
+		async (_l, api, provider, keeps) => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			// >MAX_PERSIST_CHARS: regresses persistence truncating providerPayload reasoning items.
+			const encrypted = `ENCRYPTED_REASONING_${"E".repeat(600_000)}`;
+			const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: encrypted };
+			const providerPayload: ProviderPayload = { type: "openaiResponsesHistory", provider, items: [reasoning] };
+			const thinking = {
+				type: "thinking",
+				thinking: "reasoning",
+				thinkingSignature: JSON.stringify(reasoning),
+			} as const;
+			session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+			session.appendMessage(
+				assistant([thinking, { type: "text", text: "done" }], { api, provider, providerPayload }),
+			);
+			const sessionFile = await flushed(session);
+			const persisted = await fs.readFile(sessionFile, "utf8");
+			const mtimeMs = (await fs.stat(sessionFile)).mtimeMs;
+			// Stored twice in memory; persistence drops the signature copy.
+			expect(persisted.split(encrypted).length - 1).toBe(1);
+
+			const reloaded = await reload(session);
+			const restored = message(reloaded, "assistant");
+			expect(restored.content[0]).toEqual({ ...thinking, thinkingSignature: undefined });
+			expect(restored.providerPayload).toEqual(keeps ? providerPayload : undefined);
+			// Rehydration never rewrites the file.
+			expect(await fs.readFile(sessionFile, "utf8")).toBe(persisted);
+			expect((await fs.stat(sessionFile)).mtimeMs).toBe(mtimeMs);
+			await reloaded.close();
+		},
+		15_000,
+	);
+
+	it("truncates oversized content in INVALID server-tool blocks instead of preserving them", async () => {
+		// A block failing isAnthropicServerToolHistoryBlock must NOT take the atomic path.
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		// Missing id: fails history-block validation.
+		session.appendMessage(
+			assistant([serverTool({ type: "server_tool_use", name: "web_search", input: { oversized } })]),
+		);
+		const raw = await fs.readFile(await flushed(session), "utf-8");
+		expect(raw).not.toContain(oversized);
+		expect(raw).toContain("[Session persistence truncated large content]");
+		await session.close();
+	});
+
+	it("preserves oversized native compaction state byte-for-byte across reload", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		// Replaying modified opaque state breaks the byte-identical contract.
+		const encrypted = `ENCRYPTED_COMPACTION_STATE_${"E".repeat(600_000)}`;
+		const preserveData = {
+			anthropicCompaction: { provider: "anthropic", content: "## Goal", encryptedContent: encrypted },
+		};
+		const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
+		// Brand-new sessions materialize their file on the first assistant message.
+		session.appendMessage(assistant([{ type: "text", text: "ack" }]));
+		session.appendCompaction("## Goal", "Remote compaction", keptId, 81, { preserveData });
+		const onDisk = await fs.readFile(await flushed(session), "utf8");
+		expect(onDisk.split(encrypted).length - 1).toBe(1);
+
+		const reloaded = await reload(session);
+		const entry = reloaded.getEntries().find(item => item.type === "compaction");
+		expect(entry?.type === "compaction" && entry.preserveData).toEqual(preserveData);
+		await reloaded.close();
+	}, 15_000);
+
+	// Each replays verbatim: server-tool results as opaque state, Cursor records addressed by the
+	// SHA-256 of their bytes, and Gemini thoughts with their signature.
+	it.each<[string, AssistantMessage, "content" | "providerPayload"]>([
+		[
+			"Anthropic server-tool results",
+			assistant([
+				serverTool({ type: "server_tool_use", id: "srv_web", name: "web_search", input: { query: "date" } }),
+				serverTool({
+					type: "web_search_tool_result",
+					tool_use_id: "srv_web",
+					content: [{ type: "web_search_result", encrypted_content: oversized }],
+				}),
+				serverTool({
+					type: "server_tool_use",
+					id: "srv_tool",
+					name: "tool_search_tool_bm25",
+					input: { query: "r" },
+				}),
+				serverTool({
+					type: "tool_search_tool_result",
+					tool_use_id: "srv_tool",
+					content: {
+						type: "tool_search_tool_search_result",
+						tool_references: [{ type: "tool_reference", tool_name: oversized }],
+					},
+				}),
+			]),
+			"content",
+		],
+		[
+			"Cursor server records",
+			assistant([{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "/tmp/big.txt" } }], {
+				api: "cursor-agent",
+				provider: "cursor",
+				stopReason: "toolUse",
+				providerPayload: {
+					type: "cursorHistory",
+					wireRoute: '["kimi-k3","kimi-k3",false,false,[]]',
+					digest: "digest",
+					records: [JSON.stringify({ role: "tool", content: [{ type: "tool-result", result: oversized }] })],
+				},
+			}),
+			"providerPayload",
+		],
+		[
+			"Gemini native content",
+			assistant([{ type: "thinking", thinking: oversized, thinkingSignature: "sig" }], {
+				api: "google-generative-ai",
+				provider: "factory-droid",
+				providerPayload: {
+					type: "geminiNativeContent",
+					digest: "digest",
+					content: { role: "model", parts: [{ text: oversized, thought: true, thoughtSignature: "sig" }] },
+				},
+			}),
+			"providerPayload",
+		],
+	])(
+		"preserves oversized %s byte-for-byte across reload",
+		async (_label, reply, field) => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			session.appendMessage({ role: "user", content: "go", timestamp: 1 });
+			session.appendMessage(reply);
+			const reloaded = await reload(session);
+			expect(message(reloaded, "assistant")[field]).toEqual(reply[field]);
+			await reloaded.close();
+		},
+		15_000,
+	);
+});

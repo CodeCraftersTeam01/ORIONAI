@@ -4,10 +4,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import os from 'os';
-import { execSync, spawn } from 'child_process';
+import { execSync, spawn, spawnSync } from 'child_process';
 import { startServer, openUrl } from '../../server/src/server.js';
 import { startTerminalChat } from '../src/terminalChat.js';
 import { runCliSetupWizard } from '../src/setupWizard.js';
+import { syncOrionProvidersToCli } from '../src/syncOrionToEngine.js';
 import { isAuthInitialized } from '../../server/src/services/authService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,25 +44,22 @@ function cleanPid() {
   }
 }
 
-function getRunningPids(targetPort) {
-  const pids = new Set();
-
-  // 1. Check PID from state file
+function isOrionProcess(pid) {
+  if (!pid || pid <= 0) return false;
   try {
-    if (fs.existsSync(pidFile)) {
-      const data = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
-      if (data.pid && data.pid !== process.pid) {
-        try {
-          process.kill(data.pid, 0); // check if alive
-          pids.add(data.pid);
-        } catch {
-          cleanPid();
-        }
-      }
-    }
-  } catch {}
+    if (process.platform === 'win32') return true;
+    const cmd = execSync(`ps -p ${pid} -o command=`, {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }).trim();
+    return /orion/i.test(cmd) && !/ORION WEB/i.test(cmd);
+  } catch {
+    return false;
+  }
+}
 
-  // 2. Check port listeners
+function getPortPids(targetPort) {
+  const pids = new Set();
   try {
     if (process.platform === 'win32') {
       const output = execSync(`netstat -ano | findstr :${targetPort}`, {
@@ -74,9 +72,7 @@ function getRunningPids(targetPort) {
         .forEach((line) => {
           const parts = line.trim().split(/\s+/);
           const pid = parseInt(parts[parts.length - 1], 10);
-          if (!isNaN(pid) && pid > 0 && pid !== process.pid) {
-            pids.add(pid);
-          }
+          if (!isNaN(pid) && pid > 0 && pid !== process.pid) pids.add(pid);
         });
     } else {
       const output = execSync(`lsof -ti :${targetPort}`, {
@@ -88,12 +84,39 @@ function getRunningPids(targetPort) {
         .split('\n')
         .forEach((line) => {
           const pid = parseInt(line.trim(), 10);
-          if (!isNaN(pid) && pid > 0 && pid !== process.pid) {
-            pids.add(pid);
-          }
+          if (!isNaN(pid) && pid > 0 && pid !== process.pid) pids.add(pid);
         });
     }
   } catch {}
+  return Array.from(pids);
+}
+
+function getRunningPids(targetPort) {
+  const pids = new Set();
+
+  // 1. Check PID from state file (only if port matches)
+  try {
+    if (fs.existsSync(pidFile)) {
+      const data = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+      if (data.pid && data.pid !== process.pid && (!data.port || data.port === targetPort)) {
+        try {
+          process.kill(data.pid, 0);
+          if (isOrionProcess(data.pid)) {
+            pids.add(data.pid);
+          }
+        } catch {
+          cleanPid();
+        }
+      }
+    }
+  } catch {}
+
+  // 2. Check port listeners that actually belong to Orion Agent
+  getPortPids(targetPort).forEach((pid) => {
+    if (isOrionProcess(pid)) {
+      pids.add(pid);
+    }
+  });
 
   return Array.from(pids);
 }
@@ -195,17 +218,26 @@ if (fs.existsSync(serverEnvPath)) {
   } catch {}
 }
 
-// Check if --help or -h or help
-if (args.includes('--help') || args.includes('-h') || args[0] === 'help') {
+// Check if --help or -h or help (allow engine subcommand --help to pass through)
+const hasHelpFlag = args.includes('--help') || args.includes('-h') || args[0] === 'help';
+const hasServerFlagForHelp = args.some((a) =>
+  ['start', 'serve', 'server', '--view', '-o', '--open', 'view', '--bg', '-b', '--daemon', '--stop', 'stop', '--restart', 'restart', '--status', 'status', 'setup'].includes(a)
+);
+if (hasHelpFlag && (args.length === 1 || args[0] === 'help' || hasServerFlagForHelp || args.includes('--legacy'))) {
   console.log(`
-🌌 Orion Agent CLI — Platform Asisten Cerdas Kosmik (v${appVersion})
+🌌 Orion CLI — Asisten Terminal & Platform Cerdas Kosmik (v${appVersion})
 
-Penggunaan:
-  orion                 Mulai obrolan AI interaktif di terminal (Lanjutkan sesi aktif dari View)
-  orion chat, -c        Mulai obrolan AI interaktif di terminal
-  orion --new, -n       Mulai percakapan baru di terminal (tersinkron ke View)
-  orion session         Pilih & alihkan sesi obrolan (tersinkron dengan View)
-  orion --session <id>  Buka sesi obrolan tertentu berdasarkan ID
+Penggunaan Terminal AI (Orion CLI Engine):
+  orion                 Mulai Orion CLI interaktif di terminal
+  orion "<prompt>"      Kirim prompt langsung ke Orion CLI
+  orion -p "<prompt>"   Mode cetak non-interaktif (one-shot print mode)
+  orion --continue      Lanjutkan sesi Orion CLI terakhir
+  orion --resume, session
+                        Pilih & lanjutkan sesi Orion CLI sebelumnya
+  orion --new, -n       Mulai sesi percakapan baru
+  orion --legacy        Gunakan tampilan terminal chat Orion klasik
+
+Penggunaan Server & Antarmuka Web:
   orion --view          Jalankan service dan buka antarmuka web di browser
   orion --view --bg     Jalankan service di latar belakang dan buka di browser (Rekomendasi)
   orion --bg, -b        Jalankan service server di latar belakang (daemon)
@@ -218,11 +250,13 @@ Penggunaan:
   orion --help          Tampilkan petunjuk penggunaan ini
 
 Opsi Tambahan:
-  --new, -n             Mulai sesi obrolan baru (reset percakapan)
-  --session, -s [id]    Pilih atau tentukan ID sesi yang ingin dibuka
+  --legacy              Paksa menggunakan terminal chat bawaan (tanpa Bun engine)
+  --model <provider/id> Pilih model tertentu saat meluncurkan Orion CLI
+  --thinking <tier>     Atur tingkat penalaran (off, minimal, low, medium, high, xhigh)
+  --session, -s [id]    Buka atau pilih ID sesi tertentu
   --view, -o, --open    Otomatis membuka browser default ke antarmuka web
   --bg, -b, --daemon    Jalankan service di latar belakang (bebas dari terminal)
-  --port, -p <nomor>    Tentukan port server (default: 5001)
+  --port, -p <nomor>    Tentukan port server (default: 5001, untuk mode server)
   --stop, stop          Hentikan proses yang berjalan di port target
   --restart, restart    Restart service server
   --status, status      Cek status service (aktif/nonaktif)
@@ -230,11 +264,11 @@ Opsi Tambahan:
   --help, -h            Tampilkan bantuan ini
 
 Contoh Penggunaan:
-  orion                         # Lanjutkan percakapan aktif dari Web View di terminal
-  orion --new                   # Buat percakapan baru dan lanjutkan di terminal
-  orion session                 # Pilih dari daftar sesi obrolan yang tersimpan
-  orion --view                  # Buka di browser di port 5001 (foreground)
-  orion --view --bg             # Jalankan di latar belakang & langsung buka di browser
+  orion                         # Mulai Orion CLI interaktif di terminal
+  orion -p "cek status git"     # Jalankan prompt satu kali (non-interaktif)
+  orion --resume                # Pilih dari daftar sesi Orion CLI yang tersimpan
+  orion --legacy                # Jalankan terminal chat Orion klasik
+  orion --view --bg             # Jalankan server di latar belakang & buka di browser
   orion --restart --view --bg   # Restart service & buka ulang di latar belakang
   orion --status                # Cek status service yang sedang berjalan
   orion --stop                  # Matikan service di port 5001
@@ -334,7 +368,95 @@ const isChatMode =
   sessionFlagIdx !== -1 ||
   forceNew;
 
+function resolveBunBinary() {
+  const candidates = [
+    process.env.BUN_BIN,
+    path.join(os.homedir(), '.bun', 'bin', process.platform === 'win32' ? 'bun.exe' : 'bun'),
+    '/opt/homebrew/bin/bun',
+    '/usr/local/bin/bun',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const cmd = process.platform === 'win32' ? 'where bun' : 'which bun';
+    const resolved = execSync(cmd, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] })
+      .trim()
+      .split(/\r?\n/)[0];
+    if (resolved && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Bun not found on PATH
+  }
+  return null;
+}
+
+function buildEngineArgs(rawArgs) {
+  const engineArgs = [];
+  const wrapperOnly = new Set(['chat', '--chat', '-c', 'interactive', '-i', '--new', '-n', '--legacy']);
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (wrapperOnly.has(arg)) {
+      continue;
+    }
+    if ((arg === 'session' || arg === 'sessions') && i === 0) {
+      engineArgs.push('--resume');
+      continue;
+    }
+    if (arg === '--session' || arg === '-s') {
+      const next = rawArgs[i + 1];
+      if (next && !next.startsWith('-')) {
+        engineArgs.push('--resume', next);
+        i += 1;
+      } else {
+        engineArgs.push('--resume');
+      }
+      continue;
+    }
+    engineArgs.push(arg);
+  }
+  return engineArgs;
+}
+
 if (isChatMode && !isServerCommand) {
+  const useLegacy = args.includes('--legacy');
+  const engineCliPath = path.resolve(__dirname, '../engine/packages/coding-agent/src/cli.ts');
+  const bunBin = resolveBunBinary();
+
+  if (!useLegacy && bunBin && fs.existsSync(engineCliPath)) {
+    try {
+      syncOrionProvidersToCli();
+    } catch (syncErr) {
+      console.warn(`⚠️  Gagal menyinkronkan provider Orion ke Orion CLI: ${syncErr.message}`);
+    }
+
+    const forwardArgs = buildEngineArgs(args);
+    const engineEnv = {
+      ...process.env,
+      PI_CONFIG_DIR: process.env.PI_CONFIG_DIR || '.orion-cli',
+    };
+    const result = spawnSync(bunBin, [engineCliPath, ...forwardArgs], {
+      stdio: 'inherit',
+      env: engineEnv,
+      cwd: process.cwd(),
+    });
+
+    if (result.error) {
+      console.warn(`⚠️  Gagal menjalankan Orion CLI Engine (${result.error.message}), beralih ke mode klasik...`);
+    } else {
+      process.exit(result.status ?? 0);
+    }
+  } else if (!useLegacy) {
+    const missing = !bunBin ? 'runtime Bun' : 'Orion CLI Engine';
+    console.warn(`⚠️  ${missing} tidak ditemukan, beralih ke mode terminal klasik (--legacy).`);
+  }
+
   await startTerminalChat({
     sessionId: targetSessionId,
     forceNew,
@@ -363,6 +485,14 @@ if (isBackgroundMode && !isDaemonInternal) {
     }
     console.log(`💡 Untuk cek status: orion --status | Hentikan: orion --stop\n`);
     process.exit(0);
+  }
+
+  // Guard against non-Orion service occupying targetPort (e.g., ORION WEB on 5001)
+  const foreignPids = getPortPids(targetPort).filter((pid) => !isOrionProcess(pid));
+  if (foreignPids.length > 0) {
+    console.error(`\n⚠️  Port ${targetPort} sedang digunakan oleh aplikasi lain (PID: ${foreignPids.join(', ')}), bukan Orion Agent.`);
+    console.error(`💡 Gunakan port lain agar tidak bentrok: orion --view --bg --port ${targetPort + 1}\n`);
+    process.exit(1);
   }
 
   ensureRuntimeDir();

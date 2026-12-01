@@ -8,6 +8,7 @@ import {
   testCustomProviderConnection,
   fetchProviderModels,
   testSpecificModel,
+  getModelReasoningProfile,
 } from '../services/aiService.js';
 import {
   getAllSessions,
@@ -23,6 +24,47 @@ import {
 import { chatRateLimiter, validateChatInput } from '../middleware/security.js';
 import { logger } from '../services/loggerService.js';
 import { getCombos } from '../services/comboService.js';
+import { getCliLoggedInProviders } from '../services/cliStateSyncService.js';
+import { syncOrionProvidersToCli, readCliActiveSelection, stripEffortSuffix } from '../../../cli/src/syncOrionToEngine.js';
+
+function cleanProviderEffortSuffixes(providersList) {
+  if (!Array.isArray(providersList)) return [];
+  return providersList.map((p) => {
+    if (!p || !Array.isArray(p.models)) return p;
+    const seen = new Set();
+    const cleanedModels = [];
+    for (const m of p.models) {
+      if (!m) continue;
+      if (typeof m === 'string') {
+        const { cleanModel } = stripEffortSuffix(m);
+        const key = cleanModel.toLowerCase();
+        if (cleanModel && !seen.has(key)) {
+          seen.add(key);
+          cleanedModels.push(cleanModel);
+        }
+        continue;
+      }
+      const { cleanModel } = stripEffortSuffix(m.id);
+      const key = cleanModel.toLowerCase();
+      if (!cleanModel || seen.has(key)) continue;
+      seen.add(key);
+      const { cleanModel: cleanName } = stripEffortSuffix(m.name || cleanModel);
+      const { cleanModel: cleanDisplay } = stripEffortSuffix(m.displayName || cleanName || cleanModel);
+      cleanedModels.push({
+        ...m,
+        id: cleanModel,
+        name: cleanName || cleanModel,
+        ...(m.displayName ? { displayName: cleanDisplay || cleanModel } : {}),
+      });
+    }
+    return { ...p, models: cleanedModels };
+  });
+}
+
+function cleanSelectedModelRef(selectedModel) {
+  if (!selectedModel || typeof selectedModel !== 'string') return selectedModel || null;
+  return stripEffortSuffix(selectedModel).cleanModel || null;
+}
 
 const orionConfigDir = path.join(os.homedir(), '.orion');
 const providersConfigFile = path.join(orionConfigDir, 'providers.json');
@@ -40,6 +82,7 @@ const REASONING_TIERS = [
   { id: 'low', name: 'Low', desc: 'Quick and efficient' },
   { id: 'medium', name: 'Medium', desc: 'Balanced depth' },
   { id: 'high', name: 'High', desc: 'Extra thorough' },
+  { id: 'ultra', name: 'Ultra', desc: 'Maximum deep reasoning' },
 ];
 
 // Inspirational prompt suggestions
@@ -226,12 +269,15 @@ router.get('/models', (req, res) => {
     providers.forEach((prov) => {
       (prov.models || []).forEach((m) => {
         if (m && m.enabled) {
+          const profile = getModelReasoningProfile(m.id, m);
           enabledModels.push({
             id: `${prov.id}::${m.id}`,
             name: m.name || m.id,
             displayName: m.name || m.id,
             providerName: prov.name,
-            supportsReasoning: Boolean(m.supportsReasoning),
+            supportsReasoning: profile.supported,
+            reasoningTiers: profile.tiers,
+            maxReasoningTier: profile.maxTier,
             status: 'active',
           });
         }
@@ -285,44 +331,199 @@ router.get('/providers-config', (req, res) => {
       const data = JSON.parse(raw);
       if (Array.isArray(data.providers) && data.providers.length > 0) {
         let activeKeyFound = savedApiKey;
+        const officialOrionBaseUrl = (process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1').trim();
         const syncedProviders = data.providers.map((p) => {
-          if (p.id === 'orion' || p.templateId === 'orion') {
+          if (p.id === 'orion' || p.templateId === 'orion' || p.cliProviderId === 'orion') {
+            const normalizedUrl =
+              !p.baseUrl || /pi\.leopard-gila\.ts\.net|ubuntu\.leopard-gila\.ts\.net/i.test(p.baseUrl)
+                ? officialOrionBaseUrl
+                : p.baseUrl;
             const hasActiveKey = p.apiKeys?.find((k) => k.active && k.key?.trim())?.key || p.apiKey?.trim();
             if (hasActiveKey) {
               activeKeyFound = hasActiveKey;
+              if (normalizedUrl !== p.baseUrl) {
+                return { ...p, baseUrl: normalizedUrl };
+              }
             } else if (savedApiKey) {
               const keys = Array.isArray(p.apiKeys) && p.apiKeys.length > 0
                 ? p.apiKeys.map((k, idx) => (idx === 0 ? { ...k, key: savedApiKey, active: true } : k))
                 : [{ id: 'key-default', name: 'Primary Key', key: savedApiKey, active: true }];
-              return { ...p, apiKey: savedApiKey, apiKeys: keys };
+              return { ...p, baseUrl: normalizedUrl, apiKey: savedApiKey, apiKeys: keys };
+            } else if (normalizedUrl !== p.baseUrl) {
+              return { ...p, baseUrl: normalizedUrl };
             }
           }
           return p;
         });
 
+        // Merge CLI logged-in providers (~/.orion-cli/agent/agent.db + models.db) in-place without duplicating Official card
+        const cliProviders = getCliLoggedInProviders();
+        const mergedProviders = cleanProviderEffortSuffixes(
+          syncedProviders.filter((p) => p && !String(p.id || '').startsWith('cli-'))
+        );
+
+        for (const cliProv of cliProviders) {
+          const existingIdx = mergedProviders.findIndex((p) => {
+            if (cliProv.cliProviderId === 'orion') {
+              return (
+                p.id === 'orion' ||
+                p.templateId === 'orion' ||
+                p.cliProviderId === 'orion' ||
+                /orion ai \(official\)|orion official/i.test(p.name || '')
+              );
+            }
+            return (
+              p.cliProviderId === cliProv.cliProviderId ||
+              p.templateId === cliProv.cliProviderId ||
+              p.id === cliProv.id
+            );
+          });
+
+          if (existingIdx !== -1) {
+            const existing = mergedProviders[existingIdx];
+            const existingModels = Array.isArray(existing.models) ? existing.models : [];
+            const existingModelMap = new Map(existingModels.map((m) => [String(m.id || '').toLowerCase(), m]));
+            const combinedModels = [...existingModels];
+
+            for (const cliMod of cliProv.models || []) {
+              const key = String(cliMod.id || '').toLowerCase();
+              const match = existingModelMap.get(key);
+              if (match) {
+                if (cliMod.reasoning) match.reasoning = true;
+                if (cliMod.supportsReasoning !== undefined) match.supportsReasoning = cliMod.supportsReasoning;
+                if (cliMod.thinking) match.thinking = cliMod.thinking;
+                if (Array.isArray(cliMod.reasoningTiers) && cliMod.reasoningTiers.length > 0) {
+                  match.reasoningTiers = cliMod.reasoningTiers;
+                }
+                if (cliMod.capabilities) {
+                  match.capabilities = { ...(match.capabilities || {}), ...cliMod.capabilities };
+                }
+              } else {
+                combinedModels.push({ ...cliMod, fromCli: true });
+              }
+            }
+
+            const hasRealKey =
+              existing.apiKeys?.some((k) => k?.key?.trim() && k.key.trim() !== '__cli_managed__') ||
+              (existing.apiKey && existing.apiKey.trim() && existing.apiKey.trim() !== '__cli_managed__');
+
+            mergedProviders[existingIdx] = {
+              ...existing,
+              cliProviderId: cliProv.cliProviderId,
+              fromCliAuth: true,
+              requiresApiKey: false,
+              baseUrl: existing.baseUrl || cliProv.baseUrl,
+              ...(hasRealKey ? {} : { apiKey: cliProv.apiKey }),
+              models: combinedModels,
+            };
+          } else {
+            mergedProviders.unshift(cliProv);
+          }
+        }
+
+        let effectiveSelectedModel = cleanSelectedModelRef(data.selectedModel);
+        let effectiveReasoningTier = data.reasoningTier || null;
+
+        // Pull newer CLI active selection (~/.orion-cli/agent/config.yml) into Browser if CLI changed more recently
+        try {
+          const cliSel = readCliActiveSelection();
+          const provStat = fs.statSync(providersConfigFile);
+          if (cliSel && cliSel.mtimeMs > provStat.mtimeMs && cliSel.defaultModel) {
+            const rawCliModel = cliSel.defaultModel;
+            const slashPos = rawCliModel.indexOf('/');
+            const cliProvSlug = slashPos > 0 ? rawCliModel.slice(0, slashPos) : '';
+            const strippedCliId = slashPos > 0 ? rawCliModel.slice(slashPos + 1) : rawCliModel;
+
+            let matchedProvider = null;
+            let matchedModelId = null;
+
+            // 1. Match provider with cliProviderId === cliProvSlug
+            if (cliProvSlug) {
+              const cliMatchProv = mergedProviders.find((p) => p.cliProviderId === cliProvSlug);
+              if (cliMatchProv) {
+                const found = (cliMatchProv.models || []).find(
+                  (m) => m.id === strippedCliId || m.id === rawCliModel
+                );
+                if (found) {
+                  found.enabled = true;
+                  matchedProvider = cliMatchProv;
+                  matchedModelId = found.id;
+                } else {
+                  cliMatchProv.models = Array.isArray(cliMatchProv.models) ? cliMatchProv.models : [];
+                  cliMatchProv.models.unshift({ id: strippedCliId, name: strippedCliId, enabled: true, fromCli: true });
+                  matchedProvider = cliMatchProv;
+                  matchedModelId = strippedCliId;
+                }
+              }
+            }
+
+            // 2. Fallback to any provider in mergedProviders
+            if (!matchedProvider) {
+              for (const p of mergedProviders) {
+                const found = (p.models || []).find(
+                  (m) => m.id === strippedCliId || m.id === rawCliModel || m.name === strippedCliId
+                );
+                if (found) {
+                  found.enabled = true;
+                  matchedProvider = p;
+                  matchedModelId = found.id;
+                  break;
+                }
+              }
+            }
+
+            if (!matchedProvider && mergedProviders.length > 0) {
+              const targetProv = mergedProviders.find((p) => p.id === 'orion' || p.templateId === 'orion') || mergedProviders[0];
+              targetProv.models = Array.isArray(targetProv.models) ? targetProv.models : [];
+              targetProv.models.unshift({ id: strippedCliId, name: strippedCliId, enabled: true });
+              matchedProvider = targetProv;
+              matchedModelId = strippedCliId;
+            }
+
+            if (matchedProvider && matchedModelId) {
+              effectiveSelectedModel = `${matchedProvider.id}::${matchedModelId}`;
+            }
+
+            if (cliSel.thinkingLevel) {
+              effectiveReasoningTier = cliSel.thinkingLevel;
+            }
+          }
+        } catch {}
+
         return res.json({
           success: true,
-          providers: syncedProviders,
-          selectedModel: data.selectedModel || null,
-          reasoningTier: data.reasoningTier || null,
+          providers: mergedProviders,
+          selectedModel: effectiveSelectedModel,
+          reasoningTier: effectiveReasoningTier,
           apiKey: activeKeyFound,
         });
       }
     }
 
-    // Default fallback provider configuration (polosan awal tanpa model sebelum di-scan / diimpor)
-    const defaultProviders = [
-      {
-        id: 'orion',
-        name: 'Orion AI (Official)',
-        category: 'Rekomendasi',
-        baseUrl: process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1',
-        apiKey: savedApiKey,
-        requiresApiKey: true,
-        hideBaseUrl: true,
-        models: [],
-      },
-    ];
+    // Default fallback provider configuration (dynamic CLI providers merged in if already logged in via CLI)
+    const cliProvidersFallback = getCliLoggedInProviders();
+    const defaultOrion = {
+      id: 'orion',
+      templateId: 'orion',
+      name: 'Orion AI (Official)',
+      category: 'Rekomendasi',
+      baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
+      apiKey: savedApiKey,
+      requiresApiKey: cliProvidersFallback.some((c) => c.cliProviderId === 'orion') ? false : true,
+      hideBaseUrl: true,
+      models: [],
+    };
+    const defaultProviders = [defaultOrion];
+    for (const cliProv of cliProvidersFallback) {
+      if (cliProv.cliProviderId === 'orion') {
+        defaultOrion.cliProviderId = 'orion';
+        defaultOrion.fromCliAuth = true;
+        defaultOrion.models = cliProv.models || [];
+        if (!savedApiKey) defaultOrion.apiKey = cliProv.apiKey;
+      } else {
+        defaultProviders.push(cliProv);
+      }
+    }
 
     // Persist default providers to disk so ~/.orion/providers.json is never an empty array
     try {
@@ -364,18 +565,21 @@ router.post('/providers-config', (req, res) => {
   try {
     ensureConfigDir();
     const { providers = [], selectedModel = null, reasoningTier = null } = req.body;
+    const cleanedProviders = cleanProviderEffortSuffixes(providers);
+    const cleanedSelectedModel = cleanSelectedModelRef(selectedModel);
     const configData = {
-      providers,
-      selectedModel,
+      providers: cleanedProviders,
+      selectedModel: cleanedSelectedModel,
       reasoningTier,
       updatedAt: Date.now(),
     };
     fs.writeFileSync(providersConfigFile, JSON.stringify(configData, null, 2), 'utf8');
 
-    // Extract any active API key from providers and sync to credentials.json & process.env
+    // Extract any active real API key from custom/browser providers and sync to credentials.json & process.env
     for (const p of providers) {
+      if (!p || p.fromCliAuth || String(p.id || '').startsWith('cli-')) continue;
       const activeKey = p.apiKeys?.find((k) => k.active)?.key || p.apiKey;
-      if (activeKey && activeKey.trim()) {
+      if (activeKey && activeKey.trim() && activeKey.trim() !== '__cli_managed__') {
         fs.writeFileSync(
           credentialsFile,
           JSON.stringify({ apiKey: activeKey.trim(), updatedAt: Date.now() }, null, 2),
@@ -386,10 +590,63 @@ router.post('/providers-config', (req, res) => {
       }
     }
 
+    // Mirror browser provider, active model, and reasoning selection into Orion CLI
+    try {
+      syncOrionProvidersToCli();
+    } catch (syncErr) {
+      logger.warn(`Gagal sync provider/model ke Orion CLI: ${syncErr.message}`);
+    }
+
     res.json({ success: true, message: 'Provider config tersinkronisasi ke sistem.' });
   } catch (err) {
     console.error('Error saving providers-config:', err.message);
     res.status(500).json({ success: false, message: err.message || 'Gagal menyimpan konfigurasi provider.' });
+  }
+});
+
+// GET /api/chat/cli-providers-catalog (Dynamic provider templates derived from Orion CLI engine catalog)
+router.get('/cli-providers-catalog', (req, res) => {
+  try {
+    const rulesPath = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname),
+      '../../../cli/engine/packages/catalog/src/compat/rules.json'
+    );
+    if (!fs.existsSync(rulesPath)) {
+      return res.json({ success: true, templates: [] });
+    }
+    const rules = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+    const authProviders = Array.isArray(rules?.auth?.providers) ? rules.auth.providers : [];
+    const provMeta = rules?.providers && typeof rules.providers === 'object' ? rules.providers : {};
+
+    const templates = authProviders
+      .filter((ap) => ap && ap.id && ap.showInLoginList !== false && ap.disabled === undefined)
+      .map((ap) => {
+        const meta = provMeta[ap.id] || {};
+        const login = ap.login || {};
+        const baseFromValidate = login?.validate?.url
+          ? String(login.validate.url).replace(/\/models\/?$/, '')
+          : (login?.validate?.baseUrl || '');
+        const isAnthropic = ap.id.includes('anthropic') || login?.validate?.kind === 'anthropic-messages';
+        const isCustom = ap.id === 'custom-openai' || ap.id === 'custom-anthropic';
+        return {
+          id: ap.id,
+          name: ap.name || ap.id,
+          category: ap.id === 'orion' ? 'Rekomendasi' : isCustom ? 'Kustom' : (login.kind === 'oauth-code' || login.kind === 'device-code' ? 'OAuth / CLI' : 'Cloud'),
+          defaultBaseUrl: baseFromValidate || (ap.id === 'orion' ? (process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1') : ''),
+          defaultModel: meta.defaultModel || '',
+          apiType: isAnthropic ? 'anthropic-messages' : 'openai-completions',
+          requiresApiKey: login.kind === 'api-key',
+          hideBaseUrl: ap.id === 'orion',
+          placeholderKey: login.placeholder || 'sk-...',
+          description: login.instructions || `Provider ${ap.name || ap.id} terintegrasi langsung dengan Orion CLI.`,
+          fromCliCatalog: true,
+        };
+      });
+
+    return res.json({ success: true, templates });
+  } catch (err) {
+    logger.warn(`Gagal membaca CLI provider catalog: ${err.message}`);
+    return res.json({ success: true, templates: [] });
   }
 });
 

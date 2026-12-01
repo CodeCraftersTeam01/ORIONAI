@@ -16,15 +16,11 @@ dotenv.config();
 dotenv.config({ path: rootEnvPath });
 dotenv.config({ path: serverEnvPath });
 
-const BASE_URL = process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1';
+const BASE_URL = process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1';
 const API_KEY = process.env.AI_API_KEY;
 const MODEL_NAME = process.env.AI_MODEL || 'orion';
 const AGNES_MODEL = process.env.AGNES_MODEL || 'agnes-2.5-flash';
 const NEMOTRON_MODEL = process.env.NEMOTRON_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b:free';
-
-if (!API_KEY) {
-  console.warn('⚠️ [SECURITY] AI_API_KEY belum dikonfigurasi di file .env');
-}
 
 const SYSTEM_PROMPT = `Identitas Anda adalah asisten kecerdasan kosmik Orion: santun, presisi, cerdas, dan sangat membantu. Jawablah secara terstruktur menggunakan Markdown yang rapi.
 
@@ -55,6 +51,152 @@ Aturan Format & Estetika Jawaban:
    - Selalu berikan tepat satu spasi setelah setiap tanda baca (titik, koma, tanda tanya, tanda seru, titik dua, titik koma). Contoh: 'Halo! Senang bertemu dengan Anda. Ada yang bisa saya bantu hari ini?' atau 'Hello! Glad to meet you. How can I assist you today?'
    - Selalu pisahkan kata dengan penegasan tebal menggunakan spasi. Contoh: 'Saya **Orion AI**, siap membantu...' atau 'I am **Orion AI**, ready to assist...'.`;
 
+export const REASONING_TIER_CATALOG = {
+  low: { id: 'low', name: 'Low', desc: 'Quick and efficient', effort: 'low' },
+  medium: { id: 'medium', name: 'Medium', desc: 'Balanced depth', effort: 'medium' },
+  high: { id: 'high', name: 'High', desc: 'Extra thorough', effort: 'high' },
+  ultra: { id: 'ultra', name: 'Ultra', desc: 'Maximum deep reasoning', effort: 'high' },
+};
+
+/**
+ * Dynamically detect whether a model supports reasoning/thinking and which tiers it supports
+ * (from none, up to low/medium/high, up to ultra — respecting provider metadata when available).
+ */
+export function getModelReasoningProfile(modelId = '', modelMeta = null) {
+  if (!modelId) {
+    return { supported: false, tiers: [], defaultTier: null, maxTier: null, source: 'none' };
+  }
+
+  let cleanId = String(modelId);
+  if (cleanId.includes('::')) {
+    cleanId = cleanId.split('::')[1];
+  }
+  const lowerId = cleanId.toLowerCase().trim();
+  const metaName = (typeof modelMeta === 'object' && modelMeta ? (modelMeta.name || modelMeta.displayName || '') : '').toLowerCase();
+  const target = `${lowerId} ${metaName}`.trim();
+
+  // 1. Respect explicit provider/model metadata if supplied
+  if (modelMeta && typeof modelMeta === 'object') {
+    if (Array.isArray(modelMeta.reasoningTiers) && modelMeta.reasoningTiers.length > 0) {
+      const tiers = modelMeta.reasoningTiers
+        .map((t) => (typeof t === 'string' ? REASONING_TIER_CATALOG[t.toLowerCase()] : t))
+        .filter(Boolean);
+      if (tiers.length > 0) {
+        return {
+          supported: true,
+          tiers,
+          defaultTier: tiers.some((t) => t.id === 'medium') ? 'medium' : tiers[0].id,
+          maxTier: tiers[tiers.length - 1].id,
+          source: 'provider-metadata',
+        };
+      }
+    }
+    if (Array.isArray(modelMeta.reasoning_efforts) && modelMeta.reasoning_efforts.length > 0) {
+      const tiers = modelMeta.reasoning_efforts
+        .map((e) => {
+          const k = String(e).toLowerCase();
+          if (k === 'xhigh' || k === 'max' || k === 'ultra') return REASONING_TIER_CATALOG.ultra;
+          return REASONING_TIER_CATALOG[k] || { id: k, name: k.charAt(0).toUpperCase() + k.slice(1), desc: 'Provider reasoning level', effort: k };
+        })
+        .filter(Boolean);
+      if (tiers.length > 0) {
+        return {
+          supported: true,
+          tiers,
+          defaultTier: tiers.some((t) => t.id === 'medium') ? 'medium' : tiers[0].id,
+          maxTier: tiers[tiers.length - 1].id,
+          source: 'provider-metadata',
+        };
+      }
+    }
+    if (modelMeta.supportsReasoning === false) {
+      return { supported: false, tiers: [], defaultTier: null, maxTier: null, source: 'provider-metadata' };
+    }
+  }
+
+  // 2. Explicit non-reasoning fast/lite models
+  if (
+    lowerId === 'agnes' ||
+    lowerId === 'agnes-2.5-flash' ||
+    lowerId === 'agnes-3.0-flash' ||
+    lowerId === 'nemotron-3' ||
+    lowerId.includes('flash-lite') ||
+    /^(gpt-4o|gpt-4-turbo|gpt-3\.5|llama-3\.[0123]|gemma-[23])/.test(lowerId)
+  ) {
+    return { supported: false, tiers: [], defaultTier: null, maxTier: null, source: 'model-family' };
+  }
+
+  // 3. Ultra-capable flagship reasoning models (Low / Medium / High / Ultra)
+  const isUltraCapable =
+    lowerId === 'orion' ||
+    lowerId === 'orion-agent' ||
+    lowerId === 'orion-ultra' ||
+    lowerId === 'orion-pro' ||
+    /claude-(?:4|opus|sonnet-4|3[.-]7)/.test(target) ||
+    /gemini-(?:2\.5-pro|3(?:\.\d)?-pro|4)/.test(target) ||
+    /\b(?:gpt-5|o3(?!-mini)|o4|grok-[34])\b/.test(target) ||
+    /deepseek-(?:r1-0528|v3\.2)|qwen3-235b|ultra|max/.test(target);
+
+  if (isUltraCapable) {
+    const tiers = [
+      REASONING_TIER_CATALOG.low,
+      REASONING_TIER_CATALOG.medium,
+      REASONING_TIER_CATALOG.high,
+      REASONING_TIER_CATALOG.ultra,
+    ];
+    return {
+      supported: true,
+      tiers,
+      defaultTier: 'medium',
+      maxTier: 'ultra',
+      source: 'model-family',
+    };
+  }
+
+  // 4. Standard 3-tier reasoning models (Low / Medium / High)
+  const isStandardReasoning =
+    lowerId === 'orion-auto' ||
+    lowerId === 'agnes-2.5-pro' ||
+    /gemma-4/.test(target) ||
+    /gemini-(?:2\.5-flash|3(?:\.\d)?-flash)/.test(target) ||
+    /deepseek-(?:r1|reasoner|v3\.1|v4)/.test(target) ||
+    /(^|[-_/:])r1([-:_]|$)/.test(target) ||
+    /\b(?:o1|o3-mini|qwq|qwen3|marco-o1)\b/.test(target) ||
+    /(?:thinking|reasoning|reasoner)/.test(target) ||
+    (modelMeta && modelMeta.supportsReasoning === true);
+
+  if (isStandardReasoning) {
+    const tiers = [
+      REASONING_TIER_CATALOG.low,
+      REASONING_TIER_CATALOG.medium,
+      REASONING_TIER_CATALOG.high,
+    ];
+    return {
+      supported: true,
+      tiers,
+      defaultTier: 'medium',
+      maxTier: 'high',
+      source: 'model-family',
+    };
+  }
+
+  return { supported: false, tiers: [], defaultTier: null, maxTier: null, source: 'model-family' };
+}
+
+/**
+ * Build optional OpenAI-compatible reasoning parameters (reasoning_effort)
+ * for models that support native reasoning.
+ */
+export function buildReasoningApiParams(modelId = '', reasoningTier = 'medium') {
+  const profile = getModelReasoningProfile(modelId);
+  if (!profile.supported || !reasoningTier) return {};
+  const tierKey = String(reasoningTier).toLowerCase();
+  const effort = tierKey === 'ultra' || tierKey === 'xhigh' || tierKey === 'max'
+    ? 'high'
+    : (['low', 'medium', 'high'].includes(tierKey) ? tierKey : 'medium');
+  return { reasoning_effort: effort };
+}
+
 /**
  * Configure behavior, temperature, and system prompt according to selected model & reasoning tier
  */
@@ -62,9 +204,9 @@ export function getModelConfig(modelId = 'orion', reasoningTier = 'medium') {
   let normalizedModel = modelId || 'orion';
   let normalizedTier = reasoningTier || 'medium';
 
-  // Strip provider prefix if present (e.g. orion::orion -> orion)
+  // Strip provider prefix if present (e.g. orion::deepseek-v4.1-flash -> deepseek-v4.1-flash)
   if (typeof normalizedModel === 'string' && normalizedModel.includes('::')) {
-    normalizedModel = normalizedModel.split('::')[1];
+    normalizedModel = normalizedModel.split('::').slice(1).join('::');
   }
 
   // Normalize legacy IDs
@@ -79,12 +221,19 @@ export function getModelConfig(modelId = 'orion', reasoningTier = 'medium') {
     normalizedTier = 'medium';
   }
 
-  // Model Agnes 2.5 Flash (tidak bisa pakai penalaran)
+  // Preserve the exact selected model ID for upstream routing (never silently override to 'orion' or 'agnes-2.5-flash')
+  const exactUpstreamModel =
+    normalizedModel && normalizedModel !== 'orion' && normalizedModel !== 'orion-agent'
+      ? normalizedModel
+      : MODEL_NAME;
+
+  // Model Agnes (hanya 'agnes' polos yang fallback ke AGNES_MODEL; versi spesifik tetap dipertahankan)
   if (normalizedModel === 'agnes' || normalizedModel === 'agnes-2.5-flash' || (typeof normalizedModel === 'string' && normalizedModel.startsWith('agnes'))) {
+    const agnesUpstream = normalizedModel === 'agnes' ? AGNES_MODEL : normalizedModel;
     return {
-      id: 'agnes-2.5-flash',
-      name: 'Agnes 2.5 Flash',
-      upstreamModel: AGNES_MODEL,
+      id: agnesUpstream,
+      name: agnesUpstream === 'agnes-2.5-flash' ? 'Agnes 2.5 Flash' : agnesUpstream,
+      upstreamModel: agnesUpstream,
       temperature: 0.7,
       systemPromptExtra: `
 [IDENTITAS: AGNES 2.5 FLASH]
@@ -110,14 +259,14 @@ Karakteristik Operasional:
     };
   }
 
-  // Model Orion dengan Tingkat Penalaran: Low, Medium, High
+  // Model Orion & semua model lain (deepseek-v4.1-flash, gemma-4-31b, claude, gpt, dll.) dengan exactUpstreamModel
   switch (normalizedTier) {
     case 'low':
       return {
-        id: 'orion',
+        id: normalizedModel || 'orion',
         tier: 'low',
-        name: 'Orion (Low)',
-        upstreamModel: MODEL_NAME,
+        name: `${normalizedModel || 'Orion'} (Low)`,
+        upstreamModel: exactUpstreamModel,
         temperature: 0.85,
         systemPromptExtra: `
 [TINGKAT PENALARAN ORION: LOW (QUICK AND EFFICIENT)]
@@ -128,36 +277,55 @@ Karakteristik & Batasan Perilaku Anda:
 4. Jangan berlagak seperti ensiklopedia. Berikan intinya saja dalam 1-2 kalimat santai atau beberapa butir ringkas.`,
       };
 
+    case 'ultra':
+    case 'xhigh':
+      return {
+        id: normalizedModel || 'orion',
+        tier: 'ultra',
+        name: `${normalizedModel || 'Orion'} (Ultra)`,
+        upstreamModel: exactUpstreamModel,
+        temperature: 0.25,
+        systemPromptExtra: `
+[TINGKAT PENALARAN ORION: ULTRA (MAXIMUM DEEP REASONING & ARCHITECTURAL SYNTHESIS)]
+Karakteristik & Keunggulan Analitis Maksimal:
+1. Anda berada dalam mode Ultra Reasoning — lakukan penalaran multi-tahap secara menyeluruh dari first-principles, analisis alternatif, trade-off jangka panjang, performa, keamanan, serta edge-cases kritis.
+2. WAJIB awali respons dengan blok penalaran terstruktur di dalam tag <think>...</think> menggunakan sub-judul tebal (**Membedah akar masalah**, **Mengevaluasi alternatif & risiko**, **Menyusun arsitektur solusi**) dan penyebutan istilah/berkas dalam backtick (\`nama_file\`), lalu tulis jawaban akhir yang rapi di luar tag </think>.
+3. Verifikasi setiap asumsi teknis secara ketat sebelum menyimpulkan; sajikan solusi siap-produksi yang presisi, modular, dan bebas celah.
+4. Gunakan diagram Mermaid (\`\`\`mermaid\nflowchart TD\n...) atau tabel komparasi bila memperjelas arsitektur kompleks.`,
+      };
+
     case 'high':
     case 'max':
       return {
-        id: 'orion',
+        id: normalizedModel || 'orion',
         tier: 'high',
-        name: 'Orion (High)',
-        upstreamModel: MODEL_NAME,
+        name: `${normalizedModel || 'Orion'} (High)`,
+        upstreamModel: exactUpstreamModel,
         temperature: 0.35,
         systemPromptExtra: `
 [TINGKAT PENALARAN ORION: HIGH (EXTRA THOROUGH & DEEP REASONING)]
 Karakteristik & Keunggulan Analitis Anda:
 1. Anda adalah Orion dalam mode Extra Thorough dengan kecerdasan maksimal, daya nalar komprehensif (deep reasoning), analitis, dan berbobot profesional tingkat tinggi.
-2. Bedah setiap pertanyaan dari first-principles (akar masalah), jelaskan konteks arsitektur, trade-off, dan edge-cases secara mendalam.
-3. Gunakan blok kode Mermaid (\`\`\`mermaid\nflowchart TD\n...) untuk memvisualisasikan arsitektur sistem atau alur proses jika relevan.
-4. Sertakan best practice industri dan rekomendasi optimasi yang mutakhir.`,
+2. WAJIB awali respons teknis/analitis dengan blok penalaran terstruktur di dalam tag <think>...</think> menggunakan sub-judul tebal (**Menganalisis konteks**, **Merancang solusi**) dan penyebutan berkas/komponen dalam backtick (\`nama\`), lalu tulis jawaban akhir di luar tag </think>.
+3. Bedah setiap pertanyaan dari first-principles (akar masalah), jelaskan konteks arsitektur, trade-off, dan edge-cases secara mendalam.
+4. Gunakan blok kode Mermaid (\`\`\`mermaid\nflowchart TD\n...) untuk memvisualisasikan arsitektur sistem atau alur proses jika relevan.
+5. Sertakan best practice industri dan rekomendasi optimasi yang mutakhir.`,
       };
 
     case 'medium':
     default:
       return {
-        id: 'orion',
+        id: normalizedModel || 'orion',
         tier: 'medium',
-        name: 'Orion (Medium)',
-        upstreamModel: MODEL_NAME,
+        name: `${normalizedModel || 'Orion'} (Medium)`,
+        upstreamModel: exactUpstreamModel,
         temperature: 0.7,
         systemPromptExtra: `
 [TINGKAT PENALARAN ORION: MEDIUM (BALANCED DEPTH)]
 Karakteristik:
 1. Anda adalah Orion dalam mode Balanced Depth—keseimbangan ideal antara kedalaman, akurasi, dan kecepatan praktis untuk percakapan sehari-hari.
-2. Berikan jawaban yang terstruktur, ramah, solutif, tidak terlalu singkat dan juga tidak berlebihan panjangnya.`,
+2. Untuk pertanyaan teknis, analisis, atau pemecahan masalah, awali dengan penalaran singkat terstruktur di dalam tag <think>...</think> (1-2 paragraf dengan judul tebal **...**), lalu berikan jawaban akhir yang jelas di luar tag </think>.
+3. Berikan jawaban yang terstruktur, ramah, solutif, tidak terlalu singkat dan juga tidak berlebihan panjangnya.`,
       };
   }
 }
@@ -875,17 +1043,32 @@ async function streamChatCompletionInternal({
       console.log(`[AI STREAM] Routing request -> modelId: "${model}", targetModel: "${targetModel}", targetUrl: "${targetUrl}"`);
     }
 
-    const response = await fetch(targetUrl, {
+    const reasoningParams = buildReasoningApiParams(model, reasoningTier);
+    const baseStreamPayload = {
+      model: targetModel,
+      messages: messages,
+      stream: true,
+      temperature: temperature,
+      ...reasoningParams,
+    };
+
+    let response = await fetch(targetUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: targetModel,
-        messages: messages,
-        stream: true,
-        temperature: temperature,
-      }),
+      body: JSON.stringify(baseStreamPayload),
       signal,
     });
+
+    // Safe fallback if custom/third-party endpoint does not accept reasoning_effort
+    if (!response.ok && (response.status === 400 || response.status === 422) && reasoningParams.reasoning_effort) {
+      const { reasoning_effort: _ignored, ...fallbackPayload } = baseStreamPayload;
+      response = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(fallbackPayload),
+        signal,
+      });
+    }
 
     if (!response.ok) {
       const errText = await response.text();
@@ -1241,10 +1424,22 @@ export async function fetchProviderModels({ baseUrl, apiKey }) {
 
         if (models.length > 0) {
           const uniqueModels = Array.from(new Set(models));
+          const rawList = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : Array.isArray(data) ? data : [];
+          const modelProfiles = {};
+          uniqueModels.forEach((id) => {
+            const rawObj = rawList.find((m) => m && typeof m === 'object' && (m.id === id || m.name === id || m.model === id));
+            const profile = getModelReasoningProfile(id, rawObj || null);
+            modelProfiles[id] = {
+              supportsReasoning: profile.supported,
+              reasoningTiers: profile.tiers.map((t) => t.id),
+              maxReasoningTier: profile.maxTier,
+            };
+          });
           return {
             success: true,
             endpoint: url,
             models: uniqueModels,
+            modelProfiles,
             message: `Berhasil mendeteksi ${uniqueModels.length} model dari ${url}.`,
           };
         }

@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execSync } from 'child_process';
-import { streamChatCompletion } from '../../server/src/services/aiService.js';
+import { streamChatCompletion, getModelReasoningProfile } from '../../server/src/services/aiService.js';
 import { runAgentLoop, resolveApproval } from '../../server/src/agent/agentLoop.js';
 import {
   getAllSessions,
@@ -542,7 +542,7 @@ function loadSyncedConfig() {
         id: 'orion',
         name: 'Orion AI (Official)',
         category: 'Rekomendasi',
-        baseUrl: process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1',
+        baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
         apiKey: apiKey,
         requiresApiKey: true,
         hideBaseUrl: true,
@@ -706,7 +706,7 @@ export function getAvailableModels(syncedConfig) {
         provider: {
           id: 'orion',
           name: 'Orion AI (Official)',
-          baseUrl: process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1',
+          baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
         },
       });
     }
@@ -830,19 +830,25 @@ export async function showSplashScreen() {
   console.clear();
 }
 
-// Print minimalist chat header (Pi style)
+// Print minimalist chat header (Antigravity / Obsidian style)
 export function printHeader(modelId, tier, hasKey = false, activeSessionTitle = null) {
-  console.log(`${c.brightCyan}${c.bold}🌌 ORION AGENT TERMINAL CHAT${c.reset} ${c.dim}(Pi-Engine v1.1.0)${c.reset}`);
-  if (activeSessionTitle) {
-    console.log(`${c.gray}Sesi Aktif:${c.reset} ${c.brightWhite}${c.bold}${activeSessionTitle}${c.reset} ${c.dim}• Tersinkron dengan View (/session)${c.reset}`);
-  }
+  const shortModel = typeof modelId === 'string' && modelId.includes('::') ? modelId.split('::')[1] : (modelId || 'orion');
+  const wsName = path.basename(process.cwd()) || '~';
+  const keyDot = hasKey ? `${c.green}●${c.reset}` : `${c.yellow}○${c.reset}`;
   console.log(
-    `${c.gray}Pintasan:${c.reset} ${c.yellow}Ctrl+L${c.reset} ${c.dim}(Model)${c.reset} · ${c.yellow}Shift+Tab${c.reset} ${c.dim}(Reasoning)${c.reset} · ${c.yellow}!cmd${c.reset} ${c.dim}(Shell)${c.reset} · ${c.yellow}/${c.reset} ${c.dim}(Perintah)${c.reset}`
+    `${c.dim}╭─${c.reset} ${c.brightWhite}${c.bold}✦ ORION AGENT${c.reset} ${c.dim}·${c.reset} ${keyDot} ${c.cyan}${shortModel}${c.reset} ${c.dim}(${tier || 'medium'}) · 📁 ${wsName}${c.reset}`
+  );
+  const sessionPart = activeSessionTitle
+    ? `${c.gray}Sesi:${c.reset} ${c.white}${activeSessionTitle}${c.reset} ${c.dim}·${c.reset} `
+    : '';
+  console.log(
+    `${c.dim}╰─${c.reset} ${sessionPart}${c.yellow}Ctrl+L${c.reset} ${c.dim}Model ·${c.reset} ${c.yellow}Shift+Tab${c.reset} ${c.dim}Tier ·${c.reset} ${c.yellow}/think${c.reset} ${c.dim}Trace ·${c.reset} ${c.yellow}/${c.reset} ${c.dim}Perintah${c.reset}`
   );
 }
 
 const COMMAND_ITEMS = [
   { label: 'agent', detail: 'Toggle mode AI Agent otonom (tool call & terminal)', action: 'agent' },
+  { label: 'think', detail: 'Toggle tampilan detail penalaran/thinking (ringkas vs penuh)', action: 'think' },
   { label: 'combos', detail: 'Pilih & kelola Model Combo & Router (Fallback, Round Robin, Fusion)', action: 'combos' },
   { label: 'combo', detail: 'Alias /combos untuk router kombinasi model', action: 'combos' },
   { label: 'reload', detail: 'Muat ulang konfigurasi, provider & environment (/reload)', action: 'reload' },
@@ -1111,12 +1117,17 @@ function readInteractivePrompt({ syncedConfig, currentModel, reasoningTier, user
         return;
       }
 
-      // Shift+Tab (Pi Shortcut: Instantly cycle Reasoning Tier)
+      // Shift+Tab (Dynamically cycle Reasoning Tier supported by active model)
       if (key === '\u001b[Z') {
         clearUI();
-        const tiers = ['low', 'medium', 'high'];
-        const nextIdx = (tiers.indexOf(reasoningTier) + 1) % tiers.length;
+        const profile = getModelReasoningProfile(currentModel);
         cleanup();
+        if (!profile.supported || profile.tiers.length === 0) {
+          resolve({ type: 'tier_unsupported' });
+          return;
+        }
+        const tiers = profile.tiers.map((t) => t.id);
+        const nextIdx = (tiers.indexOf(reasoningTier) + 1) % tiers.length;
         resolve({ type: 'switch_tier', tier: tiers[nextIdx] });
         return;
       }
@@ -1515,6 +1526,7 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
   let reasoningTier = syncedConfig.reasoningTier || 'medium';
   let userApiKey = syncedConfig.apiKey || '';
   let isAgentMode = syncedConfig.agentMode !== undefined ? syncedConfig.agentMode : true;
+  let showFullThought = false;
 
   // Load or initialize synced chat session from ~/.orion/sessions.json
   let currentSession = null;
@@ -1639,6 +1651,11 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
       reasoningTier = inputResult.tier;
       saveSyncedConfig({ reasoningTier });
       console.log(`\n${c.green}✓ Tingkat penalaran diatur ke: ${c.bold}${reasoningTier}${c.reset}\n`);
+      continue;
+    }
+
+    if (inputResult.type === 'tier_unsupported') {
+      console.log(`\n${c.yellow}ℹ Model aktif (${currentModel}) tidak mendukung pengaturan tingkat penalaran.${c.reset}\n`);
       continue;
     }
 
@@ -2000,49 +2017,68 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
               onEvent: async (event) => {
                 if (event.type === 'agent_step') {
                   liveThoughtPreview = '';
-                  spinner.update(`[Tahap ${event.step}/${event.maxSteps}] Menganalisis & merancang tindakan...`);
+                  spinner.update(`Thinking... [Step ${event.step}/${event.maxSteps}]`);
+                } else if (event.type === 'agent_thought_start') {
+                  liveThoughtPreview = '';
+                  spinner.start('Thinking...', true);
                 } else if (event.type === 'agent_thought_chunk') {
                   const chunkTxt = (event.chunk || '').replace(/\s+/g, ' ');
                   if (chunkTxt) {
-                    liveThoughtPreview = (liveThoughtPreview + chunkTxt).slice(-50).trim();
-                    spinner.update(`✦ ${liveThoughtPreview}...`, false);
+                    liveThoughtPreview = (liveThoughtPreview + chunkTxt).slice(-58).trim();
+                    spinner.update(`Thinking · ${liveThoughtPreview}`, false);
                   }
-                } else if (event.type === 'agent_thought') {
-                  // User request: "penalaran agent itu muncul sesaat aja kalo sudah selesai dia akan hilang"
-                  // Show thought dynamically in the temporary spinner line, then clear on next phase
-                  const th = (event.thought || event.content || '').replace(/\s+/g, ' ').trim();
+                } else if (event.type === 'agent_thought_done' || event.type === 'agent_thought') {
+                  const th = (event.thought || event.content || '').trim();
                   if (th) {
-                    spinner.update(`✦ ${th.slice(0, 50)}...`, false);
+                    spinner.stop();
+                    const dur = event.durationSec && parseFloat(event.durationSec) >= 0.1
+                      ? ` for ${event.durationSec}s`
+                      : '';
+                    if (showFullThought) {
+                      process.stdout.write(`\n  \x1b[38;5;244m◦ Thought${dur}\x1b[0m\n`);
+                      th.split('\n').forEach((line) => {
+                        process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[3m\x1b[38;5;245m${line}\x1b[0m\n`);
+                      });
+                    } else {
+                      const oneLine = th.replace(/\s+/g, ' ');
+                      const preview = oneLine.length > 76 ? `${oneLine.slice(0, 76)}…` : oneLine;
+                      process.stdout.write(`  \x1b[38;5;244m◦ Thought${dur}\x1b[0m \x1b[38;5;240m— ${preview}\x1b[0m\n`);
+                    }
                   }
+                  liveThoughtPreview = '';
+                } else if (event.type === 'agent_step_reset_content') {
+                  assistantReply = '';
+                  streamWordBuffer = '';
                 } else if (event.type === 'tool_call_start') {
                   liveThoughtPreview = '';
-                  spinner.clear();
+                  spinner.stop();
                   await streamer.flush();
                   const rawTool = event.tool || event.toolCall?.name || 'tool';
                   const toolArgs = event.args || event.toolCall?.args || {};
-                  const stepLabel = event.toolIndex && event.totalTools ? `[${event.toolIndex}/${event.totalTools}] ` : '';
-                  
-                  // Render Pi-style call header
-                  if (rawTool === 'bash' || rawTool === 'run_command') {
-                    const cmd = toolArgs.command || toolArgs.cmd || '...';
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37m$ ${cmd}\x1b[0m\n`);
-                  } else if (rawTool === 'write' || rawTool === 'write_file') {
-                    const p = toolArgs.path || toolArgs.file_path || '...';
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37mwrite\x1b[0m \x1b[38;5;81m${p}\x1b[0m\n`);
-                  } else if (rawTool === 'read' || rawTool === 'read_file') {
-                    const p = toolArgs.path || '...';
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37mread\x1b[0m \x1b[38;5;81m${p}\x1b[0m\n`);
-                  } else if (rawTool === 'edit' || rawTool === 'edit_file') {
-                    const p = toolArgs.path || '...';
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37medit\x1b[0m \x1b[38;5;81m${p}\x1b[0m\n`);
-                  } else if (rawTool === 'ls' || rawTool === 'list_dir') {
-                    const p = toolArgs.path || '.';
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37mls\x1b[0m \x1b[38;5;81m${p}\x1b[0m\n`);
-                  } else {
-                    const target = toolArgs.path || toolArgs.command || toolArgs.query || (Object.keys(toolArgs).length ? JSON.stringify(toolArgs) : '');
-                    process.stdout.write(`\n\x1b[38;5;75m⚡ Tool ${stepLabel}\x1b[1m\x1b[37m${rawTool}\x1b[0m ${target ? `\x1b[90m(${target})\x1b[0m` : ''}\n`);
-                  }
-                  spinner.start(`Menjalankan ${rawTool}...`);
+                  const actionMap = {
+                    bash: 'Running',
+                    run_command: 'Running',
+                    read: 'Reading',
+                    read_file: 'Reading',
+                    write: 'Writing',
+                    write_file: 'Writing',
+                    edit: 'Editing',
+                    edit_file: 'Editing',
+                    ls: 'Listing',
+                    list_dir: 'Listing',
+                    find: 'Searching',
+                    find_files: 'Searching',
+                    grep: 'Grep',
+                    grep_search: 'Grep',
+                    delete_file: 'Deleting',
+                    use_skill: 'Skill',
+                  };
+                  const verb = actionMap[rawTool] || rawTool;
+                  const target =
+                    rawTool === 'bash' || rawTool === 'run_command'
+                      ? `$ ${(toolArgs.command || toolArgs.cmd || '...').slice(0, 64)}`
+                      : toolArgs.path || toolArgs.file_path || toolArgs.skill_name || toolArgs.pattern || (rawTool === 'ls' || rawTool === 'list_dir' ? '.' : '');
+                  spinner.start(`${verb}${target ? ` ${target}` : ''}...`, true);
                 } else if (event.type === 'tool_call_waiting_approval') {
                   spinner.stop();
                   await streamer.flush();
@@ -2055,7 +2091,7 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
                     activeAbortController?.signal
                   );
                   if (approved) {
-                    spinner.start(`Mengeksekusi ${toolName}...`);
+                    spinner.start(`Executing ${toolName}...`);
                   }
                   resolveApproval(callId, approved);
                 } else if (event.type === 'tool_call_waiting_choice') {
@@ -2072,7 +2108,7 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
                     index: idx,
                   }));
 
-                  process.stdout.write(`\n\x1b[38;5;75m╭── 💬 PERTANYAAN DARI AI ──────────────────────────────────────\x1b[0m\n`);
+                  process.stdout.write(`\n\x1b[38;5;75m╭─ 💬 PERTANYAAN AI ────────────────────────────────────────────\x1b[0m\n`);
                   process.stdout.write(`\x1b[38;5;75m│\x1b[0m \x1b[1m\x1b[37m${question}\x1b[0m\n`);
                   process.stdout.write(`\x1b[38;5;75m╰───────────────────────────────────────────────────────────────\x1b[0m\n`);
 
@@ -2090,63 +2126,89 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
                     resolveApproval(callId, { selected: 'Dibatalkan', index: -1, cancelled: true });
                   }
                 } else if (event.type === 'tool_call_running') {
-                  spinner.start(`Menjalankan ${event.tool || 'tool'}...`);
+                  spinner.update(`Running ${event.tool || 'tool'}...`, false);
                 } else if (event.type === 'tool_call_complete') {
                   spinner.stop();
                   await streamer.flush();
                   const toolName = event.tool || event.toolCall?.name || 'tool';
+                  const toolArgs = event.args || event.toolCall?.args || {};
                   const isErr = event.isError || Boolean(event.result?.error);
-                  const isCommand = toolName === 'bash' || toolName === 'run_command';
-                  const tookText = (isCommand || (event.durationMs && event.durationMs > 500)) ? ` \x1b[38;5;244m(Took ${event.durationSec}s)\x1b[0m` : '';
+                  const doneMap = {
+                    bash: 'Ran',
+                    run_command: 'Ran',
+                    read: 'Read',
+                    read_file: 'Read',
+                    write: 'Created',
+                    write_file: 'Created',
+                    edit: 'Edited',
+                    edit_file: 'Edited',
+                    ls: 'Listed',
+                    list_dir: 'Listed',
+                    find: 'Found',
+                    find_files: 'Found',
+                    grep: 'Grep',
+                    grep_search: 'Grep',
+                    delete_file: 'Deleted',
+                    use_skill: 'Loaded skill',
+                    ask_user: 'Prompted',
+                  };
+                  const doneVerb = doneMap[toolName] || toolName;
+                  const target =
+                    toolName === 'bash' || toolName === 'run_command'
+                      ? `$ ${(toolArgs.command || toolArgs.cmd || '').slice(0, 56)}`
+                      : toolArgs.path || toolArgs.file_path || toolArgs.skill_name || toolArgs.pattern || (toolName === 'ls' || toolName === 'list_dir' ? '.' : '');
+                  const summaryPart = event.summary ? ` \x1b[38;5;242m· ${event.summary}\x1b[0m` : '';
+                  const tookText = event.durationSec && parseFloat(event.durationSec) >= 0.1
+                    ? ` \x1b[38;5;240m(${event.durationSec}s)\x1b[0m`
+                    : '';
 
                   if (isErr) {
-                    process.stdout.write(`  \x1b[31m✗ Error:${tookText} ${event.result?.error || 'Eksekusi gagal'}\x1b[0m\n`);
+                    process.stdout.write(`  \x1b[31m✗ ${doneVerb}\x1b[0m ${target ? `\x1b[38;5;250m${target}\x1b[0m ` : ''}${tookText} \x1b[31m— ${event.result?.error || 'Eksekusi gagal'}\x1b[0m\n`);
                   } else {
-                    const previewMsg = event.result?.message || (event.result?.path ? `File: ${event.result.path}` : '');
-                    process.stdout.write(`  \x1b[32m✓ Selesai\x1b[0m${tookText}${previewMsg ? ` \x1b[90m— ${previewMsg}\x1b[0m` : ''}\n`);
-                    
-                    // Pi-style snippet preview of written files
-                    if ((toolName === 'write' || toolName === 'write_file') && event.args?.content) {
-                      const lines = event.args.content.split('\n');
-                      const previewLines = lines.slice(0, 10);
-                      const snippet = previewLines.map((l, i) => `    \x1b[38;5;240m${String(i + 1).padStart(2)} |\x1b[0m \x1b[38;5;250m${l}\x1b[0m`).join('\n');
-                      process.stdout.write(`${snippet}\n`);
-                      if (lines.length > 10) {
-                        process.stdout.write(`    \x1b[38;5;242m... (${lines.length - 10} baris kode lagi tersimpan, total ${lines.length} baris)\x1b[0m\n`);
+                    process.stdout.write(`  \x1b[32m✓\x1b[0m \x1b[1m\x1b[37m${doneVerb}\x1b[0m ${target ? `\x1b[38;5;81m${target}\x1b[0m` : ''}${summaryPart}${tookText}\n`);
+
+                    // Compact Antigravity-style inline previews
+                    if ((toolName === 'edit' || toolName === 'edit_file')) {
+                      const editsList = Array.isArray(toolArgs.edits)
+                        ? toolArgs.edits
+                        : (toolArgs.target_content ? [{ oldText: toolArgs.target_content, newText: toolArgs.replacement_content }] : []);
+                      editsList.slice(0, 2).forEach((ed) => {
+                        const oldLines = String(ed.oldText || ed.target_content || '').split('\n').slice(0, 3);
+                        const newLines = String(ed.newText ?? ed.replacement_content ?? '').split('\n').slice(0, 3);
+                        oldLines.forEach((l) => process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[31m- ${l.slice(0, 90)}\x1b[0m\n`));
+                        newLines.forEach((l) => process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[32m+ ${l.slice(0, 90)}\x1b[0m\n`));
+                      });
+                    } else if ((toolName === 'write' || toolName === 'write_file') && toolArgs.content) {
+                      const lines = String(toolArgs.content).split('\n');
+                      const previewLines = lines.slice(0, 6);
+                      previewLines.forEach((l, i) => {
+                        process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[38;5;240m${String(i + 1).padStart(2)}\x1b[0m \x1b[38;5;250m${l.slice(0, 90)}\x1b[0m\n`);
+                      });
+                      if (lines.length > 6) {
+                        process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[38;5;242m… (+${lines.length - 6} baris, total ${lines.length})\x1b[0m\n`);
                       }
                     } else if ((toolName === 'bash' || toolName === 'run_command') && (event.result?.stdout || event.result?.output)) {
                       const out = (event.result.stdout || event.result.output || '').trim();
                       if (out) {
                         const lines = out.split('\n');
-                        const previewLines = lines.slice(0, 8);
-                        const snippet = previewLines.map((l) => `    \x1b[38;5;244m${l}\x1b[0m`).join('\n');
-                        process.stdout.write(`${snippet}\n`);
-                        if (lines.length > 8) {
-                          process.stdout.write(`    \x1b[38;5;242m... (${lines.length - 8} baris output lagi)\x1b[0m\n`);
+                        lines.slice(0, 6).forEach((l) => {
+                          process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[38;5;244m${l.slice(0, 100)}\x1b[0m\n`);
+                        });
+                        if (lines.length > 6) {
+                          process.stdout.write(`  \x1b[38;5;238m│\x1b[0m \x1b[38;5;242m… (+${lines.length - 6} baris output)\x1b[0m\n`);
                         }
                       }
                     } else if ((toolName === 'ls' || toolName === 'list_dir') && Array.isArray(event.result?.entries)) {
                       const entries = event.result.entries;
                       if (entries.length > 0) {
-                        const formattedEntries = entries.slice(0, 12).map((e) => {
-                          return e.type === 'directory' ? `\x1b[38;5;39m📁 ${e.name}/\x1b[0m` : `\x1b[38;5;250m📄 ${e.name}\x1b[0m`;
-                        }).join('  ');
-                        process.stdout.write(`    ${formattedEntries}\n`);
-                        if (entries.length > 12) {
-                          process.stdout.write(`    \x1b[38;5;242m... (+${entries.length - 12} file/folder lainnya)\x1b[0m\n`);
-                        }
-                      }
-                    } else if ((toolName === 'read' || toolName === 'read_file') && event.result?.content) {
-                      const lines = (event.result.content || '').split('\n');
-                      const previewLines = lines.slice(0, 6);
-                      const snippet = previewLines.map((l) => `    \x1b[38;5;244m${l}\x1b[0m`).join('\n');
-                      process.stdout.write(`${snippet}\n`);
-                      if (lines.length > 6) {
-                        process.stdout.write(`    \x1b[38;5;242m... (${lines.length - 6} baris lagi)\x1b[0m\n`);
+                        const formattedEntries = entries.slice(0, 10).map((e) =>
+                          e.type === 'directory' ? `\x1b[38;5;75m${e.name}/\x1b[0m` : `\x1b[38;5;250m${e.name}\x1b[0m`
+                        ).join('  ');
+                        process.stdout.write(`  \x1b[38;5;238m│\x1b[0m ${formattedEntries}${entries.length > 10 ? ` \x1b[38;5;242m(+${entries.length - 10})\x1b[0m` : ''}\n`);
                       }
                     }
                   }
-                  spinner.start('AI sedang merancang langkah selanjutnya...');
+                  spinner.start('Thinking...');
                 } else if (event.type === 'tool_call_rejected') {
                   spinner.stop();
                   await streamer.flush();
@@ -2158,11 +2220,12 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
                   process.stdout.write(`  \x1b[31m✗ Error: ${event.error || event.message}\x1b[0m\n`);
                   spinner.start('Melanjutkan...');
                 } else if (event.type === 'agent_step_complete') {
-                  spinner.stop();
-                  process.stdout.write(`  \x1b[38;5;39m↳ Selesai Tahap ${event.step}.\x1b[0m \x1b[90mLanjut ke Tahap ${event.step + 1}...\x1b[0m\n`);
-                  spinner.start(`[Tahap ${event.step + 1}] AI sedang merancang kode berikutnya...`);
+                  spinner.update(`Thinking... [Step ${event.step + 1}]`, true);
                 } else if (event.type === 'agent_chunk') {
                   spinner.stop();
+                  if (!assistantReply) {
+                    process.stdout.write('\n');
+                  }
                   assistantReply += event.chunk;
                   streamWordBuffer += event.chunk;
                   flushWordBuffer();
@@ -2171,6 +2234,7 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
                   const finalTxt = event.finalAnswer || event.content || '';
                   if (finalTxt) {
                     if (!assistantReply) {
+                      process.stdout.write('\n');
                       assistantReply = finalTxt;
                       streamWordBuffer = finalTxt;
                     } else if (finalTxt.startsWith(assistantReply)) {
@@ -2552,7 +2616,16 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
       else isAgentMode = !isAgentMode;
 
       saveSyncedConfig({ agentMode: isAgentMode });
-      console.log(`\n${c.bold}✦ Mode AI Agent (Pi-Style):${c.reset} ${isAgentMode ? `${c.green}AKTIF (Tool Calling: read, write, edit, delete, run_command)` : `${c.yellow}NONAKTIF (Mode Chat Standar)`}${c.reset}\n`);
+      console.log(`\n${c.bold}✦ Mode AI Agent (Antigravity Engine):${c.reset} ${isAgentMode ? `${c.green}AKTIF (Tool Calling & Live Reasoning)` : `${c.yellow}NONAKTIF (Mode Chat Standar)`}${c.reset}\n`);
+      return false;
+    }
+
+    if (action === '/think') {
+      if (arg === 'full' || arg === 'on') showFullThought = true;
+      else if (arg === 'compact' || arg === 'off') showFullThought = false;
+      else showFullThought = !showFullThought;
+
+      console.log(`\n${c.bold}◦ Reasoning Trace CLI:${c.reset} ${showFullThought ? `${c.cyan}PENUH (tampilkan seluruh blok penalaran)` : `${c.gray}RINGKAS (1 baris ringkasan Thought for Xs)`}${c.reset}\n`);
       return false;
     }
 
@@ -2869,13 +2942,20 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
     }
 
     if (action === '/tier' || action === '/thinking' || action.startsWith('/tie') || action.startsWith('/thin')) {
-      if (arg && ['low', 'medium', 'high'].includes(arg.toLowerCase())) {
+      const profile = getModelReasoningProfile(currentModel);
+      if (!profile.supported || profile.tiers.length === 0) {
+        console.log(`\n${c.yellow}ℹ Model aktif (${currentModel}) tidak mendukung tingkat penalaran bertingkat.${c.reset}\n`);
+        return false;
+      }
+      const allowedIds = profile.tiers.map((t) => t.id);
+      if (arg && allowedIds.includes(arg.toLowerCase())) {
         reasoningTier = arg.toLowerCase();
         saveSyncedConfig({ reasoningTier });
-        console.log(`\n${c.green}✓ Tingkat penalaran diatur ke: ${c.bold}${reasoningTier}${c.reset}\n`);
+        console.log(`\n${c.green}✓ Tingkat penalaran (${currentModel}) diatur ke: ${c.bold}${reasoningTier}${c.reset}\n`);
       } else {
-        console.log(`\n${c.bold}Tingkat Penalaran Aktif:${c.reset} ${c.cyan}${reasoningTier}${c.reset}`);
-        console.log(`${c.gray}Pilihan: ${c.yellow}/tier low${c.gray} | ${c.yellow}/tier medium${c.gray} | ${c.yellow}/tier high${c.reset}\n`);
+        const listStr = allowedIds.map((id) => `${c.yellow}/tier ${id}${c.gray}`).join(' | ');
+        console.log(`\n${c.bold}Tingkat Penalaran Aktif (${currentModel}):${c.reset} ${c.cyan}${reasoningTier}${c.reset} ${c.dim}(maks: ${profile.maxTier})${c.reset}`);
+        console.log(`${c.gray}Pilihan didukung: ${listStr}${c.reset}\n`);
       }
       return false;
     }
@@ -2919,8 +2999,9 @@ export async function startTerminalChat({ sessionId = null, forceNew = false, op
     }
 
     if (action === '/help' || action === '/h' || action === '/?') {
-      console.log(`\n${c.bold}${c.brightCyan}✦ Panduan Perintah Orion Terminal Chat (Pi Style):${c.reset}`);
+      console.log(`\n${c.bold}${c.brightCyan}✦ Panduan Perintah Orion Terminal Chat:${c.reset}`);
       console.log(`  ${c.yellow}/agent${c.reset} [on/off]           Aktifkan/nonaktifkan mode AI Agent otonom (tool calls)`);
+      console.log(`  ${c.yellow}/think${c.reset} [full/compact]     Toggle tampilan detail penalaran/thinking di terminal`);
       console.log(`  ${c.yellow}/combos, /combo${c.reset} [nama]       Pilih & kelola Model Combo & Router (Fallback, Round Robin, Fusion)`);
       console.log(`  ${c.yellow}/model${c.reset} [nama]            Pilih model AI interaktif (atau gunakan Ctrl+L)`);
       console.log(`  ${c.yellow}/thinking, /tier${c.reset} [level]  Atur penalaran (low/medium/high, atau Shift+Tab)`);

@@ -179,7 +179,7 @@ export default function ModelsView({
           providerName: 'Orion AI (Official)',
           providerId: 'orion',
           badge: 'Official',
-          endpoint: 'pi.leopard-gila.ts.net',
+          endpoint: 'api.orion.ai.id',
           supportsReasoning: true,
           baseDaysAgo: 2,
           isOfficial: true,
@@ -192,7 +192,7 @@ export default function ModelsView({
           providerName: 'Orion AI (Official)',
           providerId: 'orion',
           badge: 'Official',
-          endpoint: 'pi.leopard-gila.ts.net',
+          endpoint: 'api.orion.ai.id',
           supportsReasoning: false,
           baseDaysAgo: 9,
           isOfficial: true,
@@ -205,7 +205,7 @@ export default function ModelsView({
           providerName: 'Orion AI (Official)',
           providerId: 'orion',
           badge: 'Official',
-          endpoint: 'pi.leopard-gila.ts.net',
+          endpoint: 'api.orion.ai.id',
           supportsReasoning: true,
           baseDaysAgo: 13,
           isOfficial: true,
@@ -252,7 +252,7 @@ export default function ModelsView({
         seenModelKeys.add(dedupKey);
         seenModelKeys.add(cleanModId);
 
-        let endpointClean = 'pi.leopard-gila.ts.net';
+        let endpointClean = 'api.orion.ai.id';
         if (!isOfficial && prov.baseUrl) {
           try {
             endpointClean = prov.baseUrl.replace(/^https?:\/\//i, '').split('/')[0];
@@ -323,7 +323,7 @@ export default function ModelsView({
       id: 'orion::orion',
       modelId: 'orion',
       displayName: 'Orion Engine',
-      endpoint: 'pi.leopard-gila.ts.net',
+      endpoint: 'api.orion.ai.id',
       badge: 'Official',
     };
   }, [modelsList, selectedModel]);
