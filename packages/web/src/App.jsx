@@ -2015,7 +2015,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         // Discard stale legacy or duplicate official provider from local storage
         localProviders = (localProviders || []).filter((p) => {
           if (!p || !p.id) return false;
-          const isOfficial = p.templateId === 'orion' || p.name?.toLowerCase().includes('official') || p.id === 'orion';
+          const isOfficial =
+            p.templateId === 'orion' ||
+            p.name?.toLowerCase().includes('official') ||
+            p.id === 'orion' ||
+            p.id === 'cli-orion' ||
+            p.cliProviderId === 'orion';
           if (isOfficial && hasServerOfficial) {
             const officialServer = serverProviders.find(
               (sp) => sp.templateId === 'orion' || sp.name?.toLowerCase().includes('official') || sp.id === 'orion'

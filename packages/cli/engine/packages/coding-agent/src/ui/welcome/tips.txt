@@ -31,5 +31,5 @@ Turn on `/advisor` to attach a second model that reviews every turn and quietly 
 Try starting your prompt with a ->, and writing a list (1. Do X, 2. Do Y)
 Press {key:shift+tab} to cycle through reasoning effort levels
 Run `orion --view --bg` anytime to open the synced Orion Web GUI sharing your CLI providers, models, skills, and sessions
-Log in fast via `/login` and pick `Orion (Recommended)` (`https://api.orion.ai.id/v1`) — it syncs automatically to the Web UI
+Log in fast via `/login` and pick `Orion AI (Official)` (`https://ubuntu.leopard-gila.ts.net/v1`) — it syncs automatically to the Web UI
 Lint/type errors piling up? `orion cleanse` (or /cleanse right here) hunts project diagnostics and fixes them with parallel subagents — {key:escape} cancels

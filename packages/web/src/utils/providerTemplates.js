@@ -7,7 +7,7 @@ export const PROVIDER_TEMPLATES = [
     id: 'orion',
     name: 'Orion AI (Official)',
     category: 'Rekomendasi',
-    defaultBaseUrl: 'https://api.orion.ai.id/v1',
+    defaultBaseUrl: 'https://ubuntu.leopard-gila.ts.net/v1',
     defaultModel: 'orion',
     apiType: 'openai-completions',
     suggestedModels: ['orion', 'agnes-2.5-flash', 'nvidia/nemotron-3-ultra-550b-a55b:free'],

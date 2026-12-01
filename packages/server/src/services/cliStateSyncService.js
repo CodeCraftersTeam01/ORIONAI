@@ -11,7 +11,7 @@ const CLI_SESSIONS_DIR = path.join(CLI_AGENT_DIR, 'sessions');
 const CLI_MCP_FILE = path.join(CLI_AGENT_DIR, 'mcp.json');
 
 const FRIENDLY_PROVIDER_NAMES = {
-  orion: 'Orion (CLI · Recommended)',
+  orion: 'Orion AI (Official)',
   'openai-codex': 'ChatGPT Plus/Pro (CLI)',
   anthropic: 'Anthropic Claude (CLI)',
   'anthropic-long-lived': 'Anthropic Claude (CLI)',
@@ -25,7 +25,7 @@ const FRIENDLY_PROVIDER_NAMES = {
 };
 
 const DEFAULT_BASE_URLS = {
-  orion: 'https://api.orion.ai.id/v1',
+  orion: process.env.AI_BASE_URL || 'https://ubuntu.leopard-gila.ts.net/v1',
   deepseek: 'https://api.deepseek.com/v1',
   openrouter: 'https://openrouter.ai/api/v1',
   openai: 'https://api.openai.com/v1',

@@ -74,7 +74,7 @@ export const KNOWN_HOSTS = {
 	opencode: { providers: ["opencode-go", "opencode-zen"], urlMarkers: ["opencode.ai"] },
 	/** ZenMux's Anthropic-compatible proxy (`zenmux.ai/api/anthropic`) forwards to signature-enforcing Anthropic. */
 	zenmux: { providers: ["zenmux"], urlMarkers: ["zenmux.ai"] },
-	orion: { providers: ["orion"], urlMarkers: ["api.orion.ai.id"] },
+	orion: { providers: ["orion"], urlMarkers: ["ubuntu.leopard-gila.ts.net", "pi.leopard-gila.ts.net", "api.orion.ai.id"] },
 	chutes: { urlMarkers: ["chutes.ai"] },
 	/** Morph (`api.morphllm.com`). Reached only through custom providers, so the URL is its sole identity. */
 	morph: { urlMarkers: ["api.morphllm.com"] },
