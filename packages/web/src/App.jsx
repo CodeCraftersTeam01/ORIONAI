@@ -40,10 +40,12 @@ import {
   ChevronDown,
   Search,
   Clock,
+  PanelRight,
 } from 'lucide-react';
 import AuroraBackground from './components/AuroraBackground';
 import OrionLogo from './components/OrionLogo';
 import LoginPage from './components/LoginPage';
+import SideQuestionPane from './components/SideQuestionPane';
 
 function GithubIcon({ size = 15, className = '' }) {
   return (
@@ -85,6 +87,7 @@ const VoiceCallingOverlay = lazy(() => import('./components/VoiceCallingOverlay'
 import UpdateNotificationToast from './components/UpdateNotificationToast';
 import ThinkingIndicator from './components/ThinkingIndicator';
 import ToolCallBlock from './components/ToolCallBlock';
+import ThoughtBlock from './components/ThoughtBlock';
 import { soundEffects } from './utils/soundEffects';
 import { formatFileSize } from './utils/fileHelpers';
 import { isReasoningSupported } from './utils/modelConfig';
@@ -318,7 +321,9 @@ function resolveModelAndProvider(targetModel, providersList) {
   let effectiveModel = targetModel || 'orion::orion';
 
   if (targetModel && targetModel.includes('::')) {
-    const [provId, modId] = targetModel.split('::');
+    const parts = targetModel.split('::');
+    const provId = parts[0];
+    const modId = parts.slice(1).join('::');
     const parentProv = (providersList || []).find((p) => p.id === provId);
     if (parentProv) {
       let activeKey = parentProv.apiKeys?.find((k) => k.active)?.key || parentProv.apiKey || '';
@@ -468,6 +473,15 @@ export default function App() {
   const [attachments, setAttachments] = useState([]);
   const [previewImage, setPreviewImage] = useState(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [queuedMessages, setQueuedMessages] = useState([]);
+  const skipAutoQueueRef = useRef(false);
+  const forceDispatchNextRef = useRef(null);
+  const [isSideQuestionOpen, setIsSideQuestionOpen] = useState(false);
+  const [btwTopics, setBtwTopics] = useState([]);
+  const [activeBtwTopicId, setActiveBtwTopicId] = useState(null);
+  const [isBtwStreaming, setIsBtwStreaming] = useState(false);
+  const [streamingBtwTopicId, setStreamingBtwTopicId] = useState(null);
+  const btwAbortRef = useRef(null);
   const [soundEnabled, setSoundEnabled] = useState(() => {
     const saved = localStorage.getItem('orion_sound');
     return saved !== null ? saved === 'true' : false; // quiet by default for cozy simple feel
@@ -475,6 +489,13 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('orion_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState(null);
   const [toast, setToast] = useState(null);
@@ -513,13 +534,37 @@ export default function App() {
   // Session-level set of approved command binaries/tasks so subsequent related commands are auto-approved
   const approvedCommandsRef = useRef(new Set());
 
+  const updateToolCallInSession = (toolCallId, patch) => {
+    const targetId = activeSessionIdRef.current;
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === targetId
+          ? {
+              ...s,
+              messages: (s.messages || []).map((m) => ({
+                ...m,
+                toolCalls: (m.toolCalls || []).map((tc) =>
+                  tc.id === toolCallId ? { ...tc, ...patch } : tc
+                ),
+                timeline: (m.timeline || []).map((item) =>
+                  item.kind === 'tool' && item.id === toolCallId
+                    ? { ...item, toolCall: { ...item.toolCall, ...patch } }
+                    : item
+                ),
+              })),
+            }
+          : s
+      )
+    );
+  };
+
   const handleApproveTool = async (toolCallId, baseCmd = null) => {
     try {
       if (baseCmd) {
         approvedCommandsRef.current.add(baseCmd.toLowerCase());
       }
       approvedCommandsRef.current.add('approved_session');
-      await fetch('/api/agent/approve', {
+      const res = await fetch('/api/agent/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -529,7 +574,16 @@ export default function App() {
         },
         body: JSON.stringify({ toolCallId, approved: true }),
       });
-      soundEffects.playSend();
+      soundEffects.playSend?.();
+      updateToolCallInSession(toolCallId, { status: 'running' });
+
+      if (res.status === 404 && !isGenerating) {
+        updateToolCallInSession(toolCallId, {
+          status: 'completed',
+          result: { message: 'Disetujui (melanjutkan di giliran baru).' },
+        });
+        handleSendMessage('Ya, saya setuju dan mengizinkan. Silakan lanjutkan.');
+      }
     } catch (err) {
       console.error('Gagal menyetujui tool:', err);
     }
@@ -547,6 +601,7 @@ export default function App() {
         },
         body: JSON.stringify({ toolCallId, approved: false }),
       });
+      updateToolCallInSession(toolCallId, { status: 'rejected' });
     } catch (err) {
       console.error('Gagal menolak tool:', err);
     }
@@ -558,7 +613,7 @@ export default function App() {
       if (/^(ya|setuju|approve|lanjut|ok|yes)/i.test(selectedText)) {
         approvedCommandsRef.current.add('approved_session');
       }
-      await fetch('/api/agent/approve', {
+      const res = await fetch('/api/agent/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -573,26 +628,18 @@ export default function App() {
           approved: true,
         }),
       });
-      soundEffects.playSend();
+      soundEffects.playSend?.();
 
-      // Immediately reflect selected option in local state
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === currentSessionId
-            ? {
-                ...s,
-                messages: s.messages.map((m) => ({
-                  ...m,
-                  toolCalls: (m.toolCalls || []).map((tc) =>
-                    tc.id === toolCallId
-                      ? { ...tc, status: 'completed', result: { selected: selectedText } }
-                      : tc
-                  ),
-                })),
-              }
-            : s
-        )
-      );
+      // Immediately reflect selected option in local state (both toolCalls and timeline)
+      updateToolCallInSession(toolCallId, {
+        status: 'completed',
+        result: { selected: selectedText, message: `Dipilih: "${selectedText}"` },
+      });
+
+      // If previous agent stream expired (e.g. after server restart/refresh), continue seamlessly as follow-up turn
+      if (res.status === 404 && !isGenerating) {
+        handleSendMessage(selectedText);
+      }
     } catch (err) {
       console.error('Gagal memilih opsi tool:', err);
       showToast('Gagal mengirim opsi: ' + err.message);
@@ -689,7 +736,9 @@ export default function App() {
 
   const [reasoningTier, setReasoningTier] = useState(() => {
     const saved = localStorage.getItem('orion_reasoning_tier');
-    if (saved === 'low' || saved === 'medium' || saved === 'high') return saved;
+    if (['off', 'auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(saved)) {
+      return saved === 'ultra' ? 'xhigh' : saved;
+    }
     return 'medium';
   });
 
@@ -2112,6 +2161,31 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const warmedSessionKeysRef = useRef(new Set());
+
+  const activeSessionForWarm = sessions.find((s) => s.id === activeSessionId) || sessions[0];
+  const warmProjectPath = activeSessionForWarm?.projectPath || null;
+
+  // Pre-warm Orion CLI RPC process when entering/switching chat so first turn responds immediately
+  useEffect(() => {
+    if (currentView !== 'chat' || !activeSessionId) return;
+    const warmKey = `${activeSessionId}::${warmProjectPath || ''}`;
+    if (warmedSessionKeysRef.current.has(warmKey)) return;
+    warmedSessionKeysRef.current.add(warmKey);
+
+    const token = localStorage.getItem('orion_auth_token');
+    fetch('/api/agent/warm', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        sessionId: activeSessionId,
+        workspaceRoot: warmProjectPath || undefined,
+      }),
+    }).catch(() => {});
+  }, [currentView, activeSessionId, warmProjectPath]);
 
   // Close lightbox on Escape key
   useEffect(() => {
@@ -2442,11 +2516,366 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }
   };
 
-  // Real-time Token Streaming
-  const handleSendMessage = async (textToSend, customAttachments = null) => {
+  // Sync persisted /btw Side Question history when panel is open or session changes
+  useEffect(() => {
+    if (!isSideQuestionOpen || !activeSessionId) return;
+    let active = true;
+    const params = new URLSearchParams({ sessionId: activeSessionId });
+    if (activeProjectPath) params.set('workspaceRoot', activeProjectPath);
+    fetch(`/api/agent/btw/history?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.success || !Array.isArray(data.records)) return;
+        setBtwTopics(data.records);
+        setActiveBtwTopicId((prev) => {
+          if (prev && data.records.some((rec) => rec.id === prev)) return prev;
+          return data.records[0]?.id || null;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isSideQuestionOpen, activeSessionId, activeProjectPath]);
+
+  const handleCancelBtw = async (topicIdOverride = null) => {
+    if (btwAbortRef.current) {
+      btwAbortRef.current.abort();
+      btwAbortRef.current = null;
+    }
+    setIsBtwStreaming(false);
+    setStreamingBtwTopicId(null);
+    await fetch('/api/agent/btw/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: activeSessionId,
+        workspaceRoot: activeProjectPath || undefined,
+        ...(topicIdOverride ? { recordId: topicIdOverride } : {}),
+      }),
+    }).catch(() => {});
+  };
+
+  const handleSendBtwQuestion = async (rawQuestion, topicIdOverride = null) => {
+    const question = String(rawQuestion || '').trim();
+    if (!question || isBtwStreaming) return;
+
+    setIsSideQuestionOpen(true);
+    setIsBtwStreaming(true);
+
+    const existingTopic = topicIdOverride
+      ? btwTopics.find((t) => t.id === topicIdOverride)
+      : null;
+    const optimisticId = existingTopic?.id || `btw-temp-${Date.now()}`;
+    setStreamingBtwTopicId(optimisticId);
+    setActiveBtwTopicId(optimisticId);
+
+    const newTurn = {
+      question,
+      answer: '',
+      status: 'running',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    setBtwTopics((prev) => {
+      if (existingTopic) {
+        return prev.map((t) =>
+          t.id === existingTopic.id
+            ? { ...t, followUps: [...(t.followUps || []), newTurn], updatedAt: Date.now() }
+            : t
+        );
+      }
+      return [{ id: optimisticId, leafId: null, ...newTurn, followUps: [] }, ...prev];
+    });
+
+    const controller = new AbortController();
+    btwAbortRef.current = controller;
+
+    const { effectiveModel, activeCustomProvider, userOrionApiKey } = resolveModelAndProvider(
+      selectedModel,
+      customProviders
+    );
+
+    let realTopicId = existingTopic?.id || optimisticId;
+
+    const upsertRecord = (record) => {
+      if (!record?.id) return;
+      realTopicId = record.id;
+      setStreamingBtwTopicId(record.id);
+      setBtwTopics((prev) => {
+        const hasReal = prev.some((t) => t.id === record.id);
+        if (hasReal) {
+          return prev.map((t) => (t.id === record.id ? record : t));
+        }
+        const hasOptimistic = prev.some((t) => t.id === optimisticId);
+        if (hasOptimistic) {
+          return prev.map((t) => (t.id === optimisticId ? record : t));
+        }
+        return [record, ...prev];
+      });
+      setActiveBtwTopicId((prevId) => (prevId === optimisticId || !prevId ? record.id : prevId));
+    };
+
+    const appendDelta = (recordId, delta) => {
+      if (!delta) return;
+      const matchId = recordId || realTopicId;
+      setBtwTopics((prev) =>
+        prev.map((t) => {
+          if (t.id !== matchId && t.id !== optimisticId && t.id !== realTopicId) return t;
+          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
+          if (followUps.length > 0) {
+            const lastIdx = followUps.length - 1;
+            followUps[lastIdx] = {
+              ...followUps[lastIdx],
+              answer: `${followUps[lastIdx].answer || ''}${delta}`,
+            };
+            return { ...t, followUps };
+          }
+          return { ...t, answer: `${t.answer || ''}${delta}` };
+        })
+      );
+    };
+
+    const applyTerminalStatus = (status, errorMessage) => {
+      setBtwTopics((prev) =>
+        prev.map((t) => {
+          if (t.id !== optimisticId && t.id !== realTopicId) return t;
+          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
+          if (followUps.length > 0) {
+            const lastIdx = followUps.length - 1;
+            if (followUps[lastIdx].status === 'running') {
+              followUps[lastIdx] = { ...followUps[lastIdx], status, ...(errorMessage ? { error: errorMessage } : {}) };
+            }
+            return { ...t, followUps };
+          }
+          if (t.status === 'running') {
+            return { ...t, status, ...(errorMessage ? { error: errorMessage } : {}) };
+          }
+          return t;
+        })
+      );
+    };
+
+    try {
+      const res = await fetch('/api/agent/btw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          question,
+          ...(existingTopic && !existingTopic.id.startsWith('btw-temp-') ? { recordId: existingTopic.id } : {}),
+          model: effectiveModel || selectedModel,
+          reasoningTier,
+          customProvider: activeCustomProvider,
+          orionApiKey: userOrionApiKey,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.message || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const events = buf.split('\n\n');
+        buf = events.pop() || '';
+        for (const ev of events) {
+          for (const line of ev.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            try {
+              const parsed = JSON.parse(line.slice(6));
+              if (parsed.type === 'btw_record' && parsed.record) {
+                upsertRecord(parsed.record);
+              } else if (parsed.type === 'btw_delta') {
+                appendDelta(parsed.recordId, parsed.delta);
+              } else if (parsed.type === 'btw_done' && parsed.record) {
+                upsertRecord(parsed.record);
+              } else if (parsed.type === 'btw_error') {
+                applyTerminalStatus('error', parsed.message);
+              }
+            } catch {}
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        applyTerminalStatus('cancelled');
+      } else {
+        applyTerminalStatus('error', err.message);
+      }
+    } finally {
+      btwAbortRef.current = null;
+      setIsBtwStreaming(false);
+      setStreamingBtwTopicId(null);
+    }
+  };
+
+  const executeCliSlashCommand = async (rawCommandText) => {
+    const clean = rawCommandText.trim();
+    const spaceIdx = clean.indexOf(' ');
+    const cmd = (spaceIdx === -1 ? clean.slice(1) : clean.slice(1, spaceIdx)).toLowerCase();
+    const args = spaceIdx === -1 ? '' : clean.slice(spaceIdx + 1).trim();
+
+    if (cmd === 'btw') {
+      setInput('');
+      setActiveSkill(null);
+      setIsSideQuestionOpen(true);
+      if (args) {
+        handleSendBtwQuestion(args, null);
+      } else {
+        setActiveBtwTopicId(null);
+      }
+      return true;
+    }
+
+    if (cmd === 'settings' || cmd === 'model' || cmd === 'models' || cmd === 'skills' || cmd === 'mcp' || cmd === 'jobs' || cmd === 'schedule' || cmd === 'cron') {
+      setInput('');
+      setActiveSkill(null);
+      const viewMap = {
+        settings: 'settings',
+        model: 'models',
+        models: 'models',
+        skills: 'skills',
+        mcp: 'mcp',
+        jobs: 'jobs',
+        schedule: 'cron',
+        cron: 'cron',
+      };
+      setCurrentView(viewMap[cmd]);
+      return true;
+    }
+
+    if (cmd === 'help') {
+      setInput('');
+      setActiveSkill(null);
+      const helpContent = [
+        '**Perintah Slash Orion (CLI & GUI Parity)**',
+        '- `/btw <pertanyaan>` — Tanya pertanyaan sampingan di panel kanan (*Side Question*) tanpa mengganggu agen utama',
+        '- `/compact [instruksi]` — Kompres konteks percakapan untuk menghemat token',
+        '- `/effort [off|auto|min|low|medium|high|xhigh|max]` — Ubah tingkat penalaran secara langsung',
+        '- `/stats` — Tampilkan statistik pesan, token, dan biaya sesi',
+        '- `/rename <nama>` — Ubah nama sesi saat ini',
+        '- `/fork` / `/handoff` / `/export` — Cabang sesi, estafet ke sesi baru, atau ekspor HTML',
+        '- `/fast [on|off]` / `/slow [on|off]` — Atur mode kecepatan respons',
+        '- `/model`, `/skills`, `/mcp`, `/jobs`, `/schedule`, `/settings` — Buka halaman terkait',
+        '- `/agent [on|off]`, `/clear`, `/new` — Kontrol mode agen, bersihkan, atau buat chat baru',
+      ].join('\n');
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSessionId
+            ? {
+                ...s,
+                messages: [
+                  ...(s.messages || []),
+                  { id: `msg-help-${Date.now()}`, role: 'assistant', content: helpContent, timestamp: new Date().toISOString() },
+                ],
+              }
+            : s
+        )
+      );
+      setCurrentView('chat');
+      return true;
+    }
+
+    const rpcCommands = new Set(['compact', 'effort', 'stats', 'usage', 'session', 'rename', 'fork', 'handoff', 'export', 'fast', 'slow', 'commands']);
+    if (!rpcCommands.has(cmd)) return false;
+
+    setInput('');
+    setActiveSkill(null);
+    showToast(`Menjalankan /${cmd}...`);
+
+    try {
+      const res = await fetch('/api/agent/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          command: cmd,
+          args,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || `Gagal menjalankan /${cmd}`);
+      }
+      if (cmd === 'effort' && args) {
+        const mapped = args.toLowerCase() === 'minimal' ? 'min' : args.toLowerCase();
+        handleReasoningTierChange(mapped);
+      } else if (cmd === 'rename' && args) {
+        setSessions((prev) => prev.map((s) => (s.id === activeSessionId ? { ...s, title: args } : s)));
+      } else if (cmd === 'stats' || cmd === 'usage' || cmd === 'session') {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSessionId
+              ? {
+                  ...s,
+                  messages: [
+                    ...(s.messages || []),
+                    { id: `msg-stats-${Date.now()}`, role: 'assistant', content: `**Statistik Sesi**\n${json.message}`, timestamp: new Date().toISOString() },
+                  ],
+                }
+              : s
+          )
+        );
+        setCurrentView('chat');
+      }
+      showToast(json.message || `/${cmd} selesai.`);
+    } catch (err) {
+      showToast(err.message || `Gagal menjalankan /${cmd}`);
+    }
+    return true;
+  };
+
+  // Real-time Token Streaming (with Queued Messages support while generating)
+  const handleSendMessage = async (textToSend, customAttachments = null, customSkill = undefined) => {
     const activeAttachments = customAttachments !== null ? customAttachments : attachments;
     const rawUserText = (textToSend !== undefined ? textToSend : input).trim();
-    if ((!rawUserText && activeAttachments.length === 0 && !activeSkill) || isGenerating) return;
+    const effectiveSkill = customSkill !== undefined ? customSkill : activeSkill;
+
+    // Intercept /btw & non-blocking CLI slash commands immediately, even while agent is busy
+    if (rawUserText.startsWith('/') && !effectiveSkill) {
+      const cmdLower = rawUserText.slice(1).split(/\s+/)[0]?.toLowerCase() || '';
+      if (cmdLower === 'btw' || ['help', 'settings', 'model', 'models', 'skills', 'mcp', 'jobs', 'schedule', 'cron', 'stats', 'usage', 'session', 'rename', 'effort', 'fast', 'slow', 'export'].includes(cmdLower)) {
+        await executeCliSlashCommand(rawUserText);
+        return;
+      }
+    }
+
+    if (isGenerating) {
+      if (!rawUserText && activeAttachments.length === 0 && !effectiveSkill) return;
+      setQueuedMessages((prev) => [
+        ...prev,
+        {
+          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          sessionId: activeSessionId,
+          text: rawUserText,
+          attachments: activeAttachments,
+          skill: effectiveSkill,
+        },
+      ]);
+      setInput('');
+      setAttachments([]);
+      setActiveSkill(null);
+      skipAutoQueueRef.current = false;
+      return;
+    }
+
+    if (!rawUserText && activeAttachments.length === 0 && !effectiveSkill) return;
+
+    if (rawUserText.startsWith('/') && !effectiveSkill) {
+      const handled = await executeCliSlashCommand(rawUserText);
+      if (handled) return;
+    }
 
     // Immediately switch view to chat mode so user never bounces to dashboard
     setCurrentView('chat');
@@ -2480,7 +2909,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }
 
     // Determine active skill context
-    const skillName = activeSkill?.name || activeSkill?.label || null;
+    const skillName = effectiveSkill?.name || effectiveSkill?.label || null;
     let promptToSend = rawUserText;
     if (skillName) {
       if (!promptToSend) {
@@ -2628,9 +3057,11 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
     let accumulated = '';
     let toolCallsList = [];
+    let timelineList = [];
     let rafId = null;
+    let promotedCliSession = null;
 
-    const commitUpdate = (text, toolCalls = null) => {
+    const commitUpdate = (text, toolCalls = null, timeline = null) => {
       setSessions((prev) =>
         prev.map((s) => {
           if (s.id === targetSessionId) {
@@ -2642,6 +3073,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                       ...m,
                       content: text,
                       ...(toolCalls !== null ? { toolCalls } : {}),
+                      ...(timeline !== null ? { timeline } : {}),
                     }
                   : m
               ),
@@ -2663,6 +3095,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
             : {}),
         },
         body: JSON.stringify({
+          sessionId: activeSession?.id || undefined,
           message: displayPrompt,
           history: activeSession ? activeSession.messages : [],
           attachments: activeAttachments,
@@ -2687,12 +3120,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       const throttleCommit = (text) => {
         const now = performance.now();
-        if (now - lastCommit < 32) {
+        if (now - lastCommit < 50) {
           if (!rafId) {
             rafId = requestAnimationFrame(() => {
               rafId = null;
               lastCommit = performance.now();
-              commitUpdate(accumulated, toolCallsList);
+              commitUpdate(accumulated, toolCallsList, timelineList);
             });
           }
           return;
@@ -2702,7 +3135,43 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           rafId = null;
         }
         lastCommit = now;
-        commitUpdate(text, toolCallsList);
+        commitUpdate(text, toolCallsList, timelineList);
+      };
+
+      const upsertTimelineTool = (toolObj) => {
+        const exists = timelineList.some((item) => item.kind === 'tool' && item.id === toolObj.id);
+        if (exists) {
+          timelineList = timelineList.map((item) =>
+            item.kind === 'tool' && item.id === toolObj.id
+              ? { ...item, toolCall: { ...item.toolCall, ...toolObj } }
+              : item
+          );
+        } else {
+          timelineList = [...timelineList, { kind: 'tool', id: toolObj.id, toolCall: toolObj }];
+        }
+      };
+
+      const upsertTimelineThought = (stepNum, updater) => {
+        const thoughtId = `thought-step-${stepNum || 1}`;
+        const exists = timelineList.some((item) => item.kind === 'thought' && item.id === thoughtId);
+        if (exists) {
+          timelineList = timelineList.map((item) =>
+            item.kind === 'thought' && item.id === thoughtId ? updater(item) : item
+          );
+        } else {
+          timelineList = [
+            ...timelineList,
+            updater({
+              kind: 'thought',
+              id: thoughtId,
+              step: stepNum || 1,
+              thought: '',
+              isStreaming: true,
+              startedAt: Date.now(),
+              durationMs: null,
+            }),
+          ];
+        }
       };
 
       while (true) {
@@ -2723,30 +3192,67 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
           try {
             const parsed = JSON.parse(dataStr);
-            if (parsed.error || parsed.message && parsed.type === 'agent_error') {
+            if (parsed.error || (parsed.message && parsed.type === 'agent_error')) {
               throw new Error(parsed.error || parsed.message);
             }
 
             if (isAgentMode) {
-              if (parsed.type === 'tool_call_start') {
+              if (parsed.type === 'agent_thought_start') {
+                upsertTimelineThought(parsed.step, (item) => ({
+                  ...item,
+                  isStreaming: true,
+                  startedAt: parsed.startedAt || item.startedAt || Date.now(),
+                }));
+                commitUpdate(accumulated, toolCallsList, timelineList);
+              } else if (parsed.type === 'agent_thought_chunk') {
+                upsertTimelineThought(parsed.step, (item) => ({
+                  ...item,
+                  thought: (item.thought || '') + (parsed.chunk || ''),
+                  isStreaming: true,
+                }));
+                hasNewChunk = true;
+              } else if (parsed.type === 'agent_thought_done') {
+                upsertTimelineThought(parsed.step, (item) => ({
+                  ...item,
+                  thought: parsed.thought || item.thought,
+                  isStreaming: false,
+                  durationMs: parsed.durationMs ?? (Date.now() - (item.startedAt || Date.now())),
+                }));
+                commitUpdate(accumulated, toolCallsList, timelineList);
+              } else if (parsed.type === 'agent_thought') {
+                const tText = parsed.thought || parsed.content || '';
+                if (tText.trim()) {
+                  upsertTimelineThought(parsed.step, (item) => ({
+                    ...item,
+                    thought: tText,
+                    isStreaming: false,
+                    durationMs: parsed.durationMs ?? 0,
+                  }));
+                  commitUpdate(accumulated, toolCallsList, timelineList);
+                }
+              } else if (parsed.type === 'tool_call_start') {
+                const newTc = {
+                  id: parsed.toolCallId,
+                  tool: parsed.tool,
+                  args: parsed.args,
+                  status: parsed.needsApproval ? 'waiting_approval' : 'running',
+                  reason: parsed.reason,
+                  step: parsed.step,
+                };
                 toolCallsList = [
                   ...toolCallsList.filter((tc) => tc.id !== parsed.toolCallId),
-                  {
-                    id: parsed.toolCallId,
-                    tool: parsed.tool,
-                    args: parsed.args,
-                    status: parsed.needsApproval ? 'waiting_approval' : 'running',
-                    reason: parsed.reason,
-                  },
+                  newTc,
                 ];
-                commitUpdate(accumulated, toolCallsList);
+                upsertTimelineTool(newTc);
+                commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_waiting_approval') {
                 toolCallsList = toolCallsList.map((tc) =>
                   tc.id === parsed.toolCallId
                     ? { ...tc, status: 'waiting_approval', reason: parsed.reason }
                     : tc
                 );
-                commitUpdate(accumulated, toolCallsList);
+                upsertTimelineTool({ id: parsed.toolCallId, status: 'waiting_approval', reason: parsed.reason });
+                commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_waiting_choice') {
                 toolCallsList = toolCallsList.map((tc) =>
                   tc.id === parsed.toolCallId
@@ -2758,30 +3264,68 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                       }
                     : tc
                 );
-                commitUpdate(accumulated, toolCallsList);
+                upsertTimelineTool({
+                  id: parsed.toolCallId,
+                  status: 'waiting_choice',
+                  question: parsed.question,
+                  options: parsed.options,
+                });
+                commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_running') {
                 toolCallsList = toolCallsList.map((tc) =>
                   tc.id === parsed.toolCallId ? { ...tc, status: 'running' } : tc
                 );
-                commitUpdate(accumulated, toolCallsList);
-              } else if (parsed.type === 'tool_call_complete') {
+                upsertTimelineTool({ id: parsed.toolCallId, status: 'running' });
+                commitUpdate(accumulated, toolCallsList, timelineList);
+              } else if (parsed.type === 'tool_call_update') {
                 toolCallsList = toolCallsList.map((tc) =>
-                  tc.id === parsed.toolCallId
-                    ? { ...tc, status: parsed.isError ? 'error' : 'completed', result: parsed.result }
-                    : tc
+                  tc.id === parsed.toolCallId ? { ...tc, result: parsed.result } : tc
                 );
-                commitUpdate(accumulated, toolCallsList);
+                upsertTimelineTool({ id: parsed.toolCallId, result: parsed.result });
+                hasNewChunk = true;
+              } else if (parsed.type === 'tool_call_complete') {
+                const patch = {
+                  id: parsed.toolCallId,
+                  status: parsed.isError ? 'error' : 'completed',
+                  result: parsed.result,
+                  durationMs: parsed.durationMs,
+                  durationSec: parsed.durationSec,
+                  summary: parsed.summary,
+                };
+                toolCallsList = toolCallsList.map((tc) =>
+                  tc.id === parsed.toolCallId ? { ...tc, ...patch } : tc
+                );
+                upsertTimelineTool(patch);
+                commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_rejected') {
                 toolCallsList = toolCallsList.map((tc) =>
                   tc.id === parsed.toolCallId ? { ...tc, status: 'rejected' } : tc
                 );
-                commitUpdate(accumulated, toolCallsList);
-              } else if (parsed.type === 'agent_thought') {
-                // If message is still empty, show progress
+                upsertTimelineTool({ id: parsed.toolCallId, status: 'rejected' });
+                commitUpdate(accumulated, toolCallsList, timelineList);
+              } else if (parsed.type === 'agent_step_reset_content') {
+                accumulated = '';
+                commitUpdate(accumulated, toolCallsList, timelineList);
+              } else if (parsed.type === 'agent_chunk') {
+                if (parsed.chunk) {
+                  accumulated += parsed.chunk;
+                  hasNewChunk = true;
+                }
               } else if (parsed.type === 'agent_done') {
-                accumulated = parsed.finalAnswer;
-                commitUpdate(accumulated, toolCallsList);
+                timelineList = timelineList.map((item) =>
+                  item.kind === 'thought' && item.isStreaming
+                    ? { ...item, isStreaming: false, durationMs: item.durationMs ?? (Date.now() - (item.startedAt || Date.now())) }
+                    : item
+                );
+                accumulated = parsed.finalAnswer || accumulated;
+                commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'stream_end') {
+                if (parsed.result?.cliSessionId) {
+                  promotedCliSession = {
+                    id: parsed.result.cliSessionId,
+                    cliSessionFile: parsed.result.cliSessionFile || null,
+                  };
+                }
                 break;
               }
             } else {
@@ -2806,7 +3350,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         cancelAnimationFrame(rafId);
         rafId = null;
       }
-      commitUpdate(accumulated, toolCallsList);
+      commitUpdate(accumulated, toolCallsList, timelineList);
 
       // Fallback if stream was empty
       if (!accumulated.trim() && toolCallsList.length === 0) {
@@ -2840,6 +3384,26 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       if (!accumulated.trim()) {
         throw new Error('Tidak ada respon yang diterima dari server AI.');
+      }
+
+      if (promotedCliSession && promotedCliSession.id !== targetSessionId) {
+        const { id: cliId, cliSessionFile } = promotedCliSession;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  id: cliId,
+                  source: 'cli',
+                  ...(cliSessionFile ? { cliSessionFile } : {}),
+                }
+              : s
+          )
+        );
+        setActiveSessionId(cliId);
+        setQueuedMessages((prev) =>
+          prev.map((q) => (q.sessionId === targetSessionId ? { ...q, sessionId: cliId } : q))
+        );
       }
 
       soundEffects.playReceive();
@@ -2916,12 +3480,82 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
   };
 
   const handleStopGeneration = () => {
+    skipAutoQueueRef.current = true;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
     setIsGenerating(false);
+    const token = localStorage.getItem('orion_auth_token');
+    fetch('/api/agent/stop', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        sessionId: activeSessionId,
+        workspaceRoot: activeProjectPath || undefined,
+      }),
+    }).catch(() => {});
   };
+
+  const handleRemoveQueuedMessage = (id) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+  };
+
+  const handleEditQueuedMessage = (id) => {
+    const item = queuedMessages.find((q) => q.id === id);
+    if (!item) return;
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+    setInput(item.text || '');
+    setAttachments(item.attachments || []);
+    setActiveSkill(item.skill || null);
+  };
+
+  const handleSendQueuedMessageNow = (id) => {
+    const item = queuedMessages.find((q) => q.id === id);
+    if (!item) return;
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+    if (isGenerating) {
+      forceDispatchNextRef.current = item;
+      handleStopGeneration();
+    } else {
+      skipAutoQueueRef.current = false;
+      handleSendMessage(item.text, item.attachments, item.skill);
+    }
+  };
+
+  // Auto-dispatch queued messages sequentially once agent finishes working
+  useEffect(() => {
+    if (isGenerating) return;
+    const forced = forceDispatchNextRef.current;
+    if (forced) {
+      const timer = setTimeout(() => {
+        if (forceDispatchNextRef.current?.id === forced.id) {
+          forceDispatchNextRef.current = null;
+        }
+        skipAutoQueueRef.current = false;
+        handleSendMessage(forced.text, forced.attachments, forced.skill);
+      }, 60);
+      return () => clearTimeout(timer);
+    }
+    if (skipAutoQueueRef.current) return;
+    const nextItem = queuedMessages.find((q) => q.sessionId === activeSessionId);
+    if (!nextItem) return;
+    const timer = setTimeout(() => {
+      setQueuedMessages((prev) => prev.filter((q) => q.id !== nextItem.id));
+      handleSendMessage(nextItem.text, nextItem.attachments, nextItem.skill);
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [isGenerating, queuedMessages, activeSessionId]);
+
+  // Refresh sessions from CLI when switching back to chat or dashboard while idle
+  useEffect(() => {
+    if (!isGenerating && (currentView === 'chat' || currentView === 'dashboard')) {
+      fetchServerSessions(false);
+    }
+  }, [currentView, isGenerating, fetchServerSessions]);
 
   // Keyboard shortcut: Press Escape to stop generation
   useEffect(() => {
@@ -3025,6 +3659,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         onToggleSound={() => setSoundEnabled((prev) => !prev)}
         isOpen={isSidebarOpen}
         onCloseMobile={() => setIsSidebarOpen(false)}
+        isCollapsed={isSidebarCollapsed}
+        onToggleCollapse={() => {
+          setIsSidebarCollapsed((prev) => {
+            const next = !prev;
+            try {
+              localStorage.setItem('orion_sidebar_collapsed', next ? 'true' : 'false');
+            } catch {}
+            return next;
+          });
+        }}
         authUser={authStatus.user}
         onLogout={handleLogout}
       />
@@ -3076,6 +3720,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               </div>
 
               {/* Preserved New Chat Button */}
+              <button
+                type="button"
+                className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
+                onClick={() => setIsSideQuestionOpen((prev) => !prev)}
+                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
+                aria-label="Buka atau tutup Side Question"
+              >
+                <PanelRight size={14} />
+              </button>
+
               <button
                 type="button"
                 className="btn-simple-new-chat"
@@ -3163,6 +3817,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                   </button>
                 </>
               )}
+
+              <button
+                type="button"
+                className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
+                onClick={() => setIsSideQuestionOpen((prev) => !prev)}
+                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
+                aria-label="Buka atau tutup Side Question"
+              >
+                <PanelRight size={14} />
+              </button>
 
               <button
                 type="button"
@@ -3260,7 +3924,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
             />
           </div>
         ) : (
-          <>
+          <div className={`chat-workspace-split ${isSideQuestionOpen ? 'has-side-pane' : ''}`}>
+            <div className="chat-primary-column">
             {/* Message Stream or Unified Spatial Hero (Seamless shared elements) */}
             <div className={`messages-container ${(messages.length === 0 || currentView === 'dashboard') ? 'is-empty' : ''}`}>
               {(messages.length === 0 || currentView === 'dashboard') ? (
@@ -3442,8 +4107,30 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                           </div>
                         ) : (
                           <div className="ai-message-wrapper">
-                            {Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 && (
-                              <div className="agent-tool-calls-container">
+                            {Array.isArray(msg.timeline) && msg.timeline.length > 0 ? (
+                              <div className="agent-timeline">
+                                {msg.timeline.map((item) =>
+                                  item.kind === 'thought' ? (
+                                    <ThoughtBlock
+                                      key={item.id}
+                                      thought={item.thought}
+                                      isStreaming={Boolean(item.isStreaming && isGenerating && isStreamingThis)}
+                                      durationMs={item.durationMs}
+                                      startedAt={item.startedAt}
+                                    />
+                                  ) : (
+                                    <ToolCallBlock
+                                      key={item.id}
+                                      toolCall={item.toolCall}
+                                      onApprove={handleApproveTool}
+                                      onReject={handleRejectTool}
+                                      onChooseOption={handleChooseOption}
+                                    />
+                                  )
+                                )}
+                              </div>
+                            ) : Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 ? (
+                              <div className="agent-timeline agent-tool-calls-container">
                                 {msg.toolCalls.map((tc) => (
                                   <ToolCallBlock
                                     key={tc.id}
@@ -3454,9 +4141,11 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                                   />
                                 ))}
                               </div>
-                            )}
+                            ) : null}
                             {msg.content === '' ? (
-                              isGenerating && isStreamingThis && (!msg.toolCalls || msg.toolCalls.length === 0) ? (
+                              isGenerating &&
+                              isStreamingThis &&
+                              !(Array.isArray(msg.timeline) && msg.timeline.some((i) => (i.kind === 'thought' && i.isStreaming) || (i.kind === 'tool' && (i.toolCall?.status === 'running' || i.toolCall?.status === 'waiting_approval' || i.toolCall?.status === 'waiting_choice')))) ? (
                                 <ThinkingIndicator
                                   model={msg.model || selectedModel}
                                   reasoningTier={msg.reasoningTier || reasoningTier}
@@ -3612,6 +4301,22 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           projectName={activeProjectName}
           onOpenProjectModal={() => setIsProjectModalOpen(true)}
           onClearProject={handleClearProject}
+          pendingPrompt={(() => {
+            const lastMsg = messages[messages.length - 1];
+            if (lastMsg?.role === 'assistant' && Array.isArray(lastMsg.toolCalls)) {
+              return lastMsg.toolCalls.find(
+                (tc) => tc.status === 'waiting_choice' || tc.status === 'waiting_approval'
+              ) || null;
+            }
+            return null;
+          })()}
+          onApprovePrompt={handleApproveTool}
+          onRejectPrompt={handleRejectTool}
+          onChoosePromptOption={handleChooseOption}
+          queuedMessages={queuedMessages.filter((q) => q.sessionId === activeSessionId)}
+          onSendQueuedNow={handleSendQueuedMessageNow}
+          onEditQueued={handleEditQueuedMessage}
+          onRemoveQueued={handleRemoveQueuedMessage}
         />
 
         {/* Ambient Voice Calling Overlay with Equalizer Wave Visualizer */}
@@ -3657,7 +4362,36 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           onToggleMute={handleToggleVoiceMute}
           onEndCall={handleEndVoiceCalling}
         />
-          </>
+            </div>
+
+            {isSideQuestionOpen && (
+              <SideQuestionPane
+                topics={btwTopics}
+                activeTopicId={activeBtwTopicId}
+                onSelectTopic={(id) => setActiveBtwTopicId(id)}
+                onNewTopic={() => setActiveBtwTopicId(null)}
+                onDeleteTopic={(id) => {
+                  setBtwTopics((prev) => {
+                    const next = prev.filter((t) => t.id !== id);
+                    if (activeBtwTopicId === id) {
+                      setActiveBtwTopicId(next[0]?.id || null);
+                    }
+                    return next;
+                  });
+                }}
+                onClose={() => setIsSideQuestionOpen(false)}
+                onSendQuestion={handleSendBtwQuestion}
+                onCancelQuestion={handleCancelBtw}
+                onInjectToMain={(answer) => {
+                  setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
+                  setCurrentView('chat');
+                  showToast('Jawaban disisipkan ke kotak input utama');
+                }}
+                isStreaming={isBtwStreaming}
+                streamingTopicId={streamingBtwTopicId}
+              />
+            )}
+          </div>
         )}
         </Suspense>
       </main>
