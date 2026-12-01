@@ -1,13 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Terminal,
   FileText,
-  FilePlus,
-  FileEdit,
   Trash2,
   Folder,
   Search,
-  Check,
   AlertTriangle,
   XCircle,
   ChevronDown,
@@ -15,323 +12,506 @@ import {
   Loader2,
   ShieldAlert,
   HelpCircle,
+  Sparkles,
+  ListChecks,
+  Code2,
+  Globe,
+  Network,
 } from 'lucide-react';
+import AgentSwarmPanel from './AgentSwarmPanel';
 
-export default function ToolCallBlock({
+function getBasename(p) {
+  if (!p || typeof p !== 'string') return '';
+  const cleaned = p.replace(/\/+$/, '');
+  if (!cleaned || cleaned === '.') return '.';
+  const parts = cleaned.split(/[/\\]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+/**
+ * Antigravity IDE-style crisp file-type badge/icon
+ */
+function FileTypeBadge({ filePath, tool }) {
+  const t = (tool || '').toLowerCase();
+  if (t === 'ls' || t === 'list_dir') {
+    return <Folder size={13} className="ag-file-icon icon-folder" />;
+  }
+  if (t === 'bash' || t === 'run_command') {
+    return <Terminal size={13} className="ag-file-icon icon-term" />;
+  }
+  if (t === 'find' || t === 'find_files' || t === 'grep' || t === 'grep_search' || t === 'glob' || t === 'web_search') {
+    return <Search size={13} className="ag-file-icon icon-search" />;
+  }
+  if (t === 'todo' || t === 'todo_write') {
+    return <ListChecks size={13} className="ag-file-icon icon-skill" />;
+  }
+  if (t === 'eval' || t === 'python') {
+    return <Code2 size={13} className="ag-file-icon icon-term" />;
+  }
+  if (t === 'browser' || t === 'fetch') {
+    return <Globe size={13} className="ag-file-icon icon-ask" />;
+  }
+  if (t === 'task' || t === 'swarm' || t === 'workpool') {
+    return <Network size={13} className="ag-file-icon icon-ask" />;
+  }
+  if (t === 'delete_file') {
+    return <Trash2 size={13} className="ag-file-icon icon-delete" />;
+  }
+  if (t === 'use_skill') {
+    return <Sparkles size={13} className="ag-file-icon icon-skill" />;
+  }
+  if (t === 'ask_user') {
+    return <HelpCircle size={13} className="ag-file-icon icon-ask" />;
+  }
+
+  const ext = (getBasename(filePath).split('.').pop() || '').toLowerCase();
+  if (ext === 'jsx' || ext === 'tsx') {
+    return <span className="ag-ext-badge ext-react">⚛</span>;
+  }
+  if (ext === 'js' || ext === 'mjs' || ext === 'cjs') {
+    return <span className="ag-ext-badge ext-js">JS</span>;
+  }
+  if (ext === 'ts') {
+    return <span className="ag-ext-badge ext-ts">TS</span>;
+  }
+  if (ext === 'json') {
+    return <span className="ag-ext-badge ext-json">{'{}'}</span>;
+  }
+  if (ext === 'css' || ext === 'scss') {
+    return <span className="ag-ext-badge ext-css">#</span>;
+  }
+  if (ext === 'html' || ext === 'htm') {
+    return <span className="ag-ext-badge ext-html">&lt;&gt;</span>;
+  }
+  if (ext === 'py') {
+    return <span className="ag-ext-badge ext-py">PY</span>;
+  }
+  if (ext === 'md') {
+    return <span className="ag-ext-badge ext-md">MD</span>;
+  }
+  return <FileText size={13} className="ag-file-icon" />;
+}
+
+/**
+ * Fallback client-side diff builder if tool result doesn't include server-computed hunks
+ * (e.g. during waiting_approval or legacy saved messages).
+ */
+function buildFallbackDiff(toolName, args = {}) {
+  const t = (toolName || '').toLowerCase();
+  if (t === 'edit' || t === 'edit_file') {
+    const editsList = Array.isArray(args.edits) && args.edits.length > 0
+      ? args.edits
+      : args.target_content
+        ? [{ oldText: args.target_content, newText: args.replacement_content ?? '' }]
+        : [];
+    if (editsList.length === 0) return null;
+
+    let added = 0;
+    let removed = 0;
+    const hunks = editsList.map((ed) => {
+      const oldLines = String(ed.oldText || ed.old_str || ed.target_content || '').split('\n');
+      const newLines = String(ed.newText ?? ed.new_str ?? ed.replacement_content ?? '').split('\n');
+      removed += oldLines.length;
+      added += newLines.length;
+      return {
+        startLine: 1,
+        added: newLines.length,
+        removed: oldLines.length,
+        lines: [
+          ...oldLines.map((text, i) => ({ type: 'remove', oldLine: i + 1, newLine: null, text })),
+          ...newLines.map((text, i) => ({ type: 'add', oldLine: null, newLine: i + 1, text })),
+        ],
+      };
+    });
+    return { added, removed, hunks };
+  }
+
+  if ((t === 'write' || t === 'write_file') && typeof args.content === 'string') {
+    const lines = args.content.split('\n');
+    return {
+      added: lines.length,
+      removed: 0,
+      hunks: [
+        {
+          startLine: 1,
+          added: lines.length,
+          removed: 0,
+          lines: lines.slice(0, 60).map((text, i) => ({
+            type: 'add',
+            oldLine: null,
+            newLine: i + 1,
+            text,
+          })),
+        },
+      ],
+    };
+  }
+  return null;
+}
+
+function ToolCallBlock({
   toolCall,
   onApprove,
   onReject,
   onChooseOption,
   isApproving = false,
 }) {
-  const [isExpanded, setIsExpanded] = useState(
-    toolCall.status === 'waiting_approval' ||
-      toolCall.status === 'waiting_choice' ||
-      toolCall.status === 'running'
-  );
+  const status = toolCall.status || 'running';
+  const args = toolCall.args || {};
+  const result = toolCall.result || null;
+  const toolName = (toolCall.tool || '').toLowerCase();
+  const hasLiveOutput = Boolean(result && (result.stdout || result.stderr || result.content));
+  const [userToggled, setUserToggled] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(status === 'error');
 
-  const getToolMeta = (name) => {
-    switch (name) {
-      case 'ask_user':
-        return {
-          label: 'Pertanyaan AI',
-          icon: <HelpCircle size={14} />,
-          badge: 'TANYA',
-        };
-      case 'run_command':
-      case 'bash':
-        return {
-          label: 'Terminal Command',
-          icon: <Terminal size={14} />,
-          badge: 'BASH',
-        };
+  useEffect(() => {
+    if (userToggled) return;
+    if (status === 'error') {
+      setIsExpanded(true);
+    } else if (status === 'running' && hasLiveOutput && ['bash', 'run_command', 'eval', 'python'].includes(toolName)) {
+      setIsExpanded(true);
+    } else if (status === 'completed') {
+      setIsExpanded(false);
+    }
+  }, [status, userToggled, hasLiveOutput, toolName]);
+
+  const diffData = useMemo(() => {
+    if (result?.diff && Array.isArray(result.diff.hunks) && result.diff.hunks.length > 0) {
+      return result.diff;
+    }
+    return buildFallbackDiff(toolName, args);
+  }, [result, toolName, args]);
+
+  const getVerb = () => {
+    const isRunning = status === 'running';
+    switch (toolName) {
       case 'read_file':
       case 'read':
-        return {
-          label: 'Baca File',
-          icon: <FileText size={14} />,
-          badge: 'READ',
-        };
-      case 'write_file':
-      case 'write':
-        return {
-          label: 'Tulis File',
-          icon: <FilePlus size={14} />,
-          badge: 'WRITE',
-        };
+        return isRunning ? 'Analyzing' : 'Analyzed';
       case 'edit_file':
       case 'edit':
-        return {
-          label: 'Edit Kode',
-          icon: <FileEdit size={14} />,
-          badge: 'EDIT',
-        };
+        return isRunning ? 'Editing' : 'Edited';
+      case 'write_file':
+      case 'write':
+        return isRunning ? 'Writing' : result?.is_new === false ? 'Updated' : 'Created';
       case 'delete_file':
-        return {
-          label: 'Hapus File',
-          icon: <Trash2 size={14} />,
-          badge: 'DELETE',
-        };
+        return isRunning ? 'Deleting' : 'Deleted';
       case 'list_dir':
       case 'ls':
-        return {
-          label: 'Daftar Folder',
-          icon: <Folder size={14} />,
-          badge: 'DIR',
-        };
+        return isRunning ? 'Listing' : 'Listed';
       case 'find_files':
       case 'find':
-        return {
-          label: 'Cari File',
-          icon: <Search size={14} />,
-          badge: 'FIND',
-        };
+        return isRunning ? 'Finding' : 'Found';
       case 'grep_search':
       case 'grep':
-        return {
-          label: 'Cari Kode',
-          icon: <Search size={14} />,
-          badge: 'GREP',
-        };
+        return isRunning ? 'Searching' : 'Searched';
+      case 'glob':
+        return isRunning ? 'Scanning' : 'Glob';
+      case 'todo':
+      case 'todo_write':
+        return 'Tasks';
+      case 'eval':
+      case 'python':
+        return isRunning ? 'Evaluating' : 'Eval';
+      case 'browser':
+        return isRunning ? 'Browsing' : 'Browser';
+      case 'web_search':
+        return isRunning ? 'Searching web' : 'Search';
+      case 'fetch':
+        return isRunning ? 'Fetching' : 'Fetch';
+      case 'run_command':
+      case 'bash':
+        return isRunning ? 'Running' : 'Ran';
+      case 'use_skill':
+        return isRunning ? 'Loading skill' : 'Loaded skill';
+      case 'task':
+      case 'swarm':
+      case 'workpool':
+        return isRunning ? 'Agent Swarm' : 'Agent Swarm';
+      case 'ask_user':
+        return 'Asked';
       default:
-        return {
-          label: name || 'Tool Call',
-          icon: <Terminal size={14} />,
-          badge: 'TOOL',
-        };
+        return isRunning ? `Running ${toolCall.tool || 'tool'}` : toolCall.tool || 'Tool';
     }
   };
 
-  const meta = getToolMeta(toolCall.tool);
-  const args = toolCall.args || {};
-  const status = toolCall.status || 'running';
-
-  const renderStatusBadge = () => {
-    switch (status) {
-      case 'waiting_choice':
-        return (
-          <span className="agent-tool-badge badge-choice">
-            <HelpCircle size={11} />
-            <span>Pilih Respons</span>
-          </span>
-        );
-      case 'waiting_approval':
-        return (
-          <span className="agent-tool-badge badge-warning">
-            <ShieldAlert size={11} />
-            <span>Persetujuan Dibutuhkan</span>
-          </span>
-        );
-      case 'running':
-        return (
-          <span className="agent-tool-badge badge-running">
-            <Loader2 size={11} className="is-spinning" />
-            <span>Menjalankan...</span>
-          </span>
-        );
-      case 'completed':
-        return (
-          <span className="agent-tool-badge badge-success">
-            <Check size={11} />
-            <span>Selesai</span>
-          </span>
-        );
-      case 'rejected':
-        return (
-          <span className="agent-tool-badge badge-rejected">
-            <XCircle size={11} />
-            <span>Ditolak</span>
-          </span>
-        );
-      case 'error':
-        return (
-          <span className="agent-tool-badge badge-error">
-            <AlertTriangle size={11} />
-            <span>Gagal</span>
-          </span>
-        );
-      default:
-        return null;
+  const isFileTool = ['read', 'read_file', 'edit', 'edit_file', 'write', 'write_file', 'delete_file', 'ls', 'list_dir'].includes(toolName);
+  const fullPath = args.path || args.file_path || result?.path || '';
+  const todoItems = useMemo(() => {
+    if (toolName !== 'todo' && toolName !== 'todo_write') return [];
+    const list = [];
+    if (Array.isArray(args.items)) {
+      for (const it of args.items) {
+        if (typeof it === 'string') list.push({ label: it, state: 'pending' });
+        else if (it?.content || it?.title || it?.task) {
+          list.push({ label: it.content || it.title || it.task, state: it.status || 'pending' });
+        }
+      }
+    } else if (Array.isArray(args.todos)) {
+      for (const it of args.todos) {
+        if (typeof it === 'string') list.push({ label: it, state: 'pending' });
+        else if (it?.content || it?.title || it?.task) {
+          list.push({ label: it.content || it.title || it.task, state: it.status || 'pending' });
+        }
+      }
+    } else if (Array.isArray(args.phases)) {
+      for (const ph of args.phases) {
+        for (const t of ph.tasks || []) {
+          list.push({
+            label: typeof t === 'string' ? t : t.content || t.title || t.task || '',
+            state: t?.status || 'pending',
+          });
+        }
+      }
+    } else if (Array.isArray(args.ops)) {
+      for (const op of args.ops) {
+        const label = op.content || op.task || op.title || (Array.isArray(op.items) ? op.items.join(', ') : '');
+        if (label) {
+          list.push({ label, state: op.op === 'done' || op.op === 'complete' ? 'completed' : op.op === 'start' ? 'in_progress' : 'pending' });
+        }
+      }
+    } else if (args.task || args.content) {
+      const op = String(args.op || '').toLowerCase();
+      list.push({
+        label: args.task || args.content,
+        state: op === 'done' || op === 'complete' ? 'completed' : op === 'start' ? 'in_progress' : 'pending',
+      });
     }
+    return list.filter((it) => it.label);
+  }, [toolName, args]);
+
+  const displayTarget = (() => {
+    if (toolName === 'bash' || toolName === 'run_command') {
+      const label = args.purpose || toolCall.reason || args.command || args.cmd || '';
+      return label.length > 68 ? `${label.slice(0, 68)}…` : label;
+    }
+    if (toolName === 'glob') {
+      return args.pattern || args.glob || fullPath || '*';
+    }
+    if (toolName === 'find' || toolName === 'find_files' || toolName === 'grep' || toolName === 'grep_search') {
+      return args.pattern || toolCall.reason || fullPath || '.';
+    }
+    if (toolName === 'todo' || toolName === 'todo_write') {
+      if (args.task) return '';
+      if (todoItems.length > 0) {
+        const doneCount = todoItems.filter((t) => t.state === 'completed' || t.state === 'done').length;
+        return `${doneCount}/${todoItems.length}`;
+      }
+      return args.op || '';
+    }
+    if (toolName === 'eval' || toolName === 'python') {
+      if (args.title) return args.title;
+      if (toolCall.reason) return toolCall.reason;
+      const firstLine = String(args.code || args.expression || '').split('\n').map((l) => l.trim()).find(Boolean) || '';
+      const label = firstLine || 'script';
+      return label.length > 64 ? `${label.slice(0, 64)}…` : label;
+    }
+    if (toolName === 'browser') {
+      return toolCall.reason || args.action || args.url || 'browser';
+    }
+    if (toolName === 'web_search' || toolName === 'fetch') {
+      return args.query || args.url || toolCall.reason || '';
+    }
+    if (toolName === 'use_skill') {
+      return args.skill_name || '';
+    }
+    if (toolName === 'task' || toolName === 'swarm' || toolName === 'workpool') {
+      const count = result?.swarm?.total || (Array.isArray(args.tasks) ? args.tasks.length : args.task ? 1 : 0);
+      const label = result?.swarm?.title || String(args.context || args.task || '').split('\n')[0].trim();
+      const short = label.length > 52 ? `${label.slice(0, 52)}…` : label;
+      return count > 0 ? `${count} agent${count > 1 ? 's' : ''}${short ? ` · ${short}` : ''}` : short || 'subagents';
+    }
+    if (toolName === 'ask_user') {
+      const q = toolCall.question || args.question || '';
+      return q.length > 56 ? `${q.slice(0, 56)}…` : q;
+    }
+    if (fullPath && fullPath !== '.') return getBasename(fullPath);
+    return toolCall.reason || getBasename(fullPath) || '';
+  })();
+
+  const lineRangeTag = (() => {
+    if ((toolName === 'read' || toolName === 'read_file') && result?.start_line && result?.end_line) {
+      return `#L${result.start_line}-${result.end_line}`;
+    }
+    if ((toolName === 'read' || toolName === 'read_file') && result?.total_lines) {
+      return `#L1-${result.total_lines}`;
+    }
+    return null;
+  })();
+
+  const handleToggle = () => {
+    setUserToggled(true);
+    setIsExpanded((prev) => !prev);
   };
+
+  const hasDiffStats = diffData && (diffData.added > 0 || diffData.removed > 0);
 
   return (
-    <div className={`agent-tool-card status-${status}`}>
-      {/* Header Bar */}
-      <div
-        className="agent-tool-header"
-        onClick={() => setIsExpanded(!isExpanded)}
-        role="button"
-        tabIndex={0}
+    <div className={`ag-tool-item status-${status} ${isExpanded ? 'is-expanded' : ''}`}>
+      {/* Antigravity Flat Single-Line Row */}
+      <button
+        type="button"
+        className="ag-tool-row"
+        onClick={handleToggle}
+        aria-expanded={isExpanded}
+        title={fullPath || args.command || displayTarget}
       >
-        <div className="agent-tool-header-left">
-          <span className="agent-tool-chevron">
-            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span className={`ag-tool-verb ${status === 'running' ? 'thinking-shine-text' : ''}`}>
+          {getVerb()}
+        </span>
+
+        <FileTypeBadge filePath={fullPath} tool={toolName} />
+
+        {displayTarget && (
+          <span className={`ag-tool-target ${isFileTool ? 'is-file' : ''}`}>
+            {displayTarget}
           </span>
-          <span className="agent-tool-icon">{meta.icon}</span>
-          <span className="agent-tool-name">{meta.label}</span>
-          {args.path && (
-            <code className="agent-tool-target-pill">{args.path}</code>
-          )}
-          {args.command && (
-            <code className="agent-tool-target-pill">{args.command.slice(0, 40)}{args.command.length > 40 ? '...' : ''}</code>
-          )}
-          {(args.question || toolCall.question) && (
-            <code className="agent-tool-target-pill">{args.question || toolCall.question}</code>
-          )}
-        </div>
+        )}
 
-        <div className="agent-tool-header-right">
-          {renderStatusBadge()}
-        </div>
-      </div>
+        {lineRangeTag && (
+          <span className="ag-tool-lines">{lineRangeTag}</span>
+        )}
 
-      {/* Interactive Choice Box for ask_user */}
-      {status === 'waiting_choice' && (
-        <div className="agent-tool-choice-box">
-          <div className="agent-choice-desc">
-            <HelpCircle size={16} className="agent-choice-icon" />
-            <div className="agent-choice-text">
-              <strong>{toolCall.question || args.question || 'AI memerlukan tanggapan Anda:'}</strong>
-              <p>Pilih salah satu opsi di bawah untuk melanjutkan eksekusi:</p>
+        {hasDiffStats && (
+          <span className="ag-diff-counters">
+            {diffData.added > 0 && <span className="ag-diff-add-count">+{diffData.added}</span>}
+            {diffData.removed > 0 && <span className="ag-diff-del-count">-{diffData.removed}</span>}
+          </span>
+        )}
+
+        {!hasDiffStats && !lineRangeTag && toolCall.summary && status === 'completed' && (
+          <span className="ag-tool-summary">· {toolCall.summary}</span>
+        )}
+
+        {status === 'running' && (
+          <Loader2 size={12} className="ag-tool-spinner is-spinning" />
+        )}
+        {status === 'waiting_approval' && (
+          <span className="ag-tool-inline-pill pill-warn">
+            <ShieldAlert size={11} /> Menunggu Izin (di bawah)
+          </span>
+        )}
+        {status === 'waiting_choice' && (
+          <span className="ag-tool-inline-pill pill-choice">
+            <HelpCircle size={11} /> Menunggu Jawaban (di bawah)
+          </span>
+        )}
+        {status === 'error' && (
+          <span className="ag-tool-inline-pill pill-err">
+            <AlertTriangle size={11} /> Gagal
+          </span>
+        )}
+        {status === 'rejected' && (
+          <span className="ag-tool-inline-pill pill-err">
+            <XCircle size={11} /> Ditolak
+          </span>
+        )}
+
+        <span className="ag-tool-row-chevron">
+          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+      </button>
+
+      {todoItems.length > 0 && (
+        <div className="ag-todo-inline">
+          {todoItems.map((it, idx) => (
+            <div key={idx} className={`ag-todo-inline-row is-${it.state}`}>
+              <span className="ag-todo-mark">
+                {it.state === 'completed' || it.state === 'done'
+                  ? '☑'
+                  : it.state === 'in_progress' || it.state === 'start'
+                    ? '▸'
+                    : '☐'}
+              </span>
+              <span className="ag-todo-text">{it.label}</span>
             </div>
-          </div>
-
-          <div className="agent-choice-options-list">
-            {(toolCall.options || args.options || ['Ya, lanjutkan', 'Tidak, batalkan']).map((opt, idx) => {
-              const optLabel = typeof opt === 'string' ? opt : opt.label || opt.value || `Opsi ${idx + 1}`;
-              const optDesc = typeof opt === 'object' ? opt.description || opt.detail : null;
-              return (
-                <button
-                  key={idx}
-                  type="button"
-                  className="agent-btn-choice-opt"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChooseOption?.(toolCall.id, optLabel, idx);
-                  }}
-                  disabled={isApproving}
-                >
-                  <span className="agent-choice-opt-badge">{idx + 1}</span>
-                  <div className="agent-choice-opt-info">
-                    <span className="agent-choice-opt-title">{optLabel}</span>
-                    {optDesc && <span className="agent-choice-opt-sub">{optDesc}</span>}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+          ))}
         </div>
       )}
 
-      {/* Interactive Approval Banner (Terminal-style Dynamic Options) */}
-      {status === 'waiting_approval' && (
-        <div className="agent-tool-approval-box">
-          <div className="agent-approval-desc">
-            <ShieldAlert size={16} className="agent-approval-icon" />
-            <div className="agent-approval-text">
-              <strong>Tindakan ini memerlukan persetujuan Anda:</strong>
-              <p>{toolCall.reason || 'Sistem mendeteksi operasi ini berpotensi mengubah file atau mengeksekusi perintah penting.'}</p>
-            </div>
-          </div>
-
-          <div className="agent-choice-options-list">
-            <button
-              type="button"
-              className="agent-btn-choice-opt approve-opt"
-              onClick={(e) => {
-                e.stopPropagation();
-                onApprove?.(toolCall.id);
-              }}
-              disabled={isApproving}
-            >
-              <span className="agent-choice-opt-badge approve-badge">1</span>
-              <div className="agent-choice-opt-info">
-                <span className="agent-choice-opt-title">✓ Setuju (Lanjutkan)</span>
-                <span className="agent-choice-opt-sub">Izinkan operasi ini dieksekusi di proyek</span>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              className="agent-btn-choice-opt reject-opt"
-              onClick={(e) => {
-                e.stopPropagation();
-                onReject?.(toolCall.id);
-              }}
-              disabled={isApproving}
-            >
-              <span className="agent-choice-opt-badge reject-badge">2</span>
-              <div className="agent-choice-opt-info">
-                <span className="agent-choice-opt-title">✗ Tolak (Batalkan)</span>
-                <span className="agent-choice-opt-sub">Batalkan operasi ini</span>
-              </div>
-            </button>
-          </div>
-        </div>
+      {(toolName === 'task' || toolName === 'swarm' || toolName === 'workpool' || result?.swarm) && (
+        <AgentSwarmPanel swarm={result?.swarm} args={args} status={status} />
       )}
 
-      {/* Expanded Content (Arguments & Output) */}
+      {/* Expanded Details Drawer (Antigravity Diff / Compact Code / Output) */}
       {isExpanded && (
-        <div className="agent-tool-body">
-          {/* Argument Detail */}
-          {args.command && (
-            <div className="agent-tool-arg-row">
-              <span className="agent-tool-arg-label">Perintah:</span>
-              <pre className="agent-tool-code-snippet">$ {args.command}</pre>
+        <div className="ag-tool-drawer">
+          {/* Full path or command subtitle */}
+          {(fullPath || args.command) && (
+            <div className="ag-drawer-meta">
+              <span className="ag-drawer-path">{args.command ? `$ ${args.command}` : fullPath}</span>
+              {toolCall.durationSec && parseFloat(toolCall.durationSec) >= 0.1 && (
+                <span className="ag-drawer-time">{toolCall.durationSec}s</span>
+              )}
             </div>
           )}
 
-          {args.content !== undefined && (
-            <div className="agent-tool-arg-row">
-              <span className="agent-tool-arg-label">Isi Konten:</span>
-              <pre className="agent-tool-code-snippet max-h-48">{args.content.slice(0, 500)}{args.content.length > 500 ? '\n... (konten dipotong)' : ''}</pre>
+          {/* Unified Line-Numbered Diff Viewer (Red removed / Green added) */}
+          {diffData && Array.isArray(diffData.hunks) && diffData.hunks.length > 0 && (
+            <div className="ag-diff-viewer">
+              {diffData.hunks.map((hunk, hIdx) => (
+                <div key={hIdx} className="ag-diff-hunk">
+                  {hIdx > 0 && <div className="ag-diff-hunk-sep">···</div>}
+                  {(hunk.lines || []).map((ln, lIdx) => (
+                    <div key={lIdx} className={`ag-diff-line line-${ln.type}`}>
+                      <span className="ag-diff-gutter">
+                        {ln.type === 'remove' ? (ln.oldLine ?? '') : (ln.newLine ?? ln.oldLine ?? '')}
+                      </span>
+                      <span className="ag-diff-sign">
+                        {ln.type === 'add' ? '+' : ln.type === 'remove' ? '-' : ' '}
+                      </span>
+                      <span className="ag-diff-code">{ln.text || ' '}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
             </div>
           )}
 
-          {args.target_content && (
-            <div className="agent-tool-arg-row">
-              <span className="agent-tool-arg-label">Target Penggantian:</span>
-              <pre className="agent-tool-code-snippet diff-remove">- {args.target_content}</pre>
-              <pre className="agent-tool-code-snippet diff-add">+ {args.replacement_content}</pre>
-            </div>
-          )}
-
-          {/* Result Output */}
-          {toolCall.result && (
-            <div className="agent-tool-output-box">
-              <div className="agent-output-header">
-                <span>Output Hasil Eksekusi:</span>
-              </div>
-              <pre className="agent-output-content">
-                {toolCall.result.error && (
-                  <span className="text-error">{toolCall.result.error}\n</span>
-                )}
-                {toolCall.result.selected && (
-                  <span className="text-success">✓ Opsi terpilih: {toolCall.result.selected}\n</span>
-                )}
-                {toolCall.result.stdout && (
-                  <span>{toolCall.result.stdout}</span>
-                )}
-                {toolCall.result.stderr && (
-                  <span className="text-warning">{toolCall.result.stderr}</span>
-                )}
-                {toolCall.result.content && (
-                  <span>{toolCall.result.content}</span>
-                )}
-                {toolCall.result.message && (
-                  <span className="text-success">{toolCall.result.message}</span>
-                )}
-                {toolCall.result.entries && (
-                  <span>{toolCall.result.entries.map((e) => `${e.type === 'directory' ? '📁' : '📄'} ${e.name} (${e.size_bytes}B)`).join('\n')}</span>
-                )}
-                {toolCall.result.matches && (
-                  <span>{toolCall.result.matches.join('\n') || 'Tidak ada file yang cocok.'}</span>
-                )}
-                {toolCall.result.results && (
-                  <span>{toolCall.result.results.map((r) => `${r.file}:${r.line} - ${r.text}`).join('\n') || 'Tidak ditemukan kecocokan.'}</span>
-                )}
-              </pre>
+          {/* Compact Result Output (for read, bash, ls, find, grep, errors) */}
+          {result && !diffData && (
+            <div className="ag-output-drawer">
+              {result.error && (
+                <div className="ag-output-err">{result.error}</div>
+              )}
+              {result.entries && (
+                <div className="ag-entries-grid">
+                  {result.entries.length > 0 ? (
+                    result.entries.map((e, i) => (
+                      <span key={i} className={`ag-entry-chip ${e.type === 'directory' ? 'is-dir' : ''}`}>
+                        {e.type === 'directory' ? '📁' : '📄'} {e.name}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="ag-empty-note">(Direktori kosong)</span>
+                  )}
+                </div>
+              )}
+              {result.content && (
+                <pre className="ag-output-pre">
+                  {String(result.content).slice(0, 3000)}
+                  {String(result.content).length > 3000 ? '\n… (output dipotong)' : ''}
+                </pre>
+              )}
+              {(result.stdout || result.stderr) && (
+                <pre className="ag-output-pre">
+                  {result.stdout}
+                  {result.stderr && <span className="ag-output-warn">{result.stderr}</span>}
+                </pre>
+              )}
+              {result.matches && (
+                <pre className="ag-output-pre">
+                  {result.matches.join('\n') || 'Tidak ada file yang cocok.'}
+                </pre>
+              )}
+              {result.results && (
+                <pre className="ag-output-pre">
+                  {result.results.map((r) => `${r.file}:${r.line}  ${r.text}`).join('\n') || 'Tidak ditemukan kecocokan.'}
+                </pre>
+              )}
+              {!result.error && !result.entries && !result.content && !result.stdout && !result.stderr && !result.matches && !result.results && result.message && (
+                <div className="ag-output-msg">{result.message}</div>
+              )}
             </div>
           )}
         </div>
@@ -339,3 +519,5 @@ export default function ToolCallBlock({
     </div>
   );
 }
+
+export default React.memo(ToolCallBlock);
