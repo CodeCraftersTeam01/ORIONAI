@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { MCP_CATALOG } from './mcpCatalog.js';
+import { syncMcpServersToCli } from './cliStateSyncService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -553,6 +554,7 @@ class McpService {
     try {
       this.#ensureDataDir();
       fs.writeFileSync(MCP_FILE, JSON.stringify(servers, null, 2), 'utf-8');
+      syncMcpServersToCli(servers);
     } catch (err) {
       console.error('[McpService] Gagal menulis mcp_servers.json:', err.message);
     }

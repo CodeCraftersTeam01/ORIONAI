@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { getCliSessions, findCliSessionFile } from './cliStateSyncService.js';
 
 const orionConfigDir = path.join(os.homedir(), '.orion');
 const sessionsFile = path.join(orionConfigDir, 'sessions.json');
@@ -59,10 +60,23 @@ function readSessionsRaw() {
  */
 function writeSessionsRaw(data) {
   ensureConfigDir();
+  // Persist ONLY activeSessionId and at most 1 unsent empty draft session (messages.length === 0).
+  // All actual conversation history lives in ~/.orion-cli/agent/sessions/*.jsonl so CLI and GUI stay 1:1.
+  const activeId = data.activeSessionId || null;
+  const emptyDraft = Array.isArray(data.sessions)
+    ? data.sessions.find(
+        (s) =>
+          s &&
+          s.id === activeId &&
+          s.source !== 'cli' &&
+          !String(s.id || '').startsWith('cli-') &&
+          (!Array.isArray(s.messages) || s.messages.length === 0)
+      )
+    : null;
   const payload = {
-    activeSessionId: data.activeSessionId || null,
+    activeSessionId: activeId,
     updatedAt: Date.now(),
-    sessions: Array.isArray(data.sessions) ? data.sessions : [],
+    sessions: emptyDraft ? [emptyDraft] : [],
   };
 
   const tempFile = `${sessionsFile}.tmp.${Date.now()}`;
@@ -99,7 +113,22 @@ export function createDefaultSession(title = 'Percakapan Perdana') {
  */
 export function getAllSessions() {
   const data = readSessionsRaw();
-  if (!data || !Array.isArray(data.sessions) || data.sessions.length === 0) {
+  let cliSessions = [];
+  try {
+    cliSessions = getCliSessions(40);
+  } catch {}
+
+  const fileSessions = Array.isArray(data?.sessions) ? data.sessions : [];
+  const activeDraft = fileSessions.find(
+    (s) =>
+      s &&
+      s.id === data?.activeSessionId &&
+      s.source !== 'cli' &&
+      !String(s.id || '').startsWith('cli-') &&
+      (!Array.isArray(s.messages) || s.messages.length === 0)
+  );
+
+  if (cliSessions.length === 0 && !activeDraft) {
     const defaultSession = createDefaultSession();
     const initialData = {
       activeSessionId: defaultSession.id,
@@ -110,17 +139,23 @@ export function getAllSessions() {
     return initialData;
   }
 
-  // Ensure activeSessionId is valid
-  let activeId = data.activeSessionId;
-  const exists = data.sessions.some((s) => s.id === activeId);
+  const mergedSessions = [...cliSessions].sort(
+    (a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime()
+  );
+  if (activeDraft) {
+    mergedSessions.unshift(activeDraft);
+  }
+
+  let activeId = data?.activeSessionId;
+  const exists = mergedSessions.some((s) => s.id === activeId);
   if (!exists) {
-    activeId = data.sessions[0].id;
+    activeId = mergedSessions[0]?.id || null;
   }
 
   return {
     activeSessionId: activeId,
-    updatedAt: data.updatedAt || Date.now(),
-    sessions: data.sessions,
+    updatedAt: data?.updatedAt || Date.now(),
+    sessions: mergedSessions,
   };
 }
 
@@ -182,6 +217,15 @@ export function createSession({ title = 'Percakapan Baru', projectPath = null, p
  * Delete a session by ID
  */
 export function deleteSession(sessionId) {
+  if (sessionId && String(sessionId).startsWith('cli-')) {
+    const cliFile = findCliSessionFile(sessionId);
+    if (cliFile && fs.existsSync(cliFile)) {
+      try {
+        fs.unlinkSync(cliFile);
+      } catch {}
+    }
+  }
+
   const data = getAllSessions();
   const remaining = data.sessions.filter((s) => s.id !== sessionId);
 
@@ -299,39 +343,30 @@ export function syncAllSessions({ sessions = [], activeSessionId = null }) {
   }
 
   const existing = getAllSessions();
-  const existingMap = new Map((existing.sessions || []).map((s) => [s.id, s]));
+  const incomingDraft = sessions.find(
+    (s) =>
+      s &&
+      s.id === activeSessionId &&
+      s.source !== 'cli' &&
+      !String(s.id || '').startsWith('cli-') &&
+      (!Array.isArray(s.messages) || s.messages.length === 0)
+  );
 
-  const merged = sessions.map((incoming) => {
-    const prev = existingMap.get(incoming.id);
-    if (!prev) return incoming;
+  const cliOnly = (existing.sessions || []).filter(
+    (s) => s && (s.source === 'cli' || String(s.id || '').startsWith('cli-'))
+  );
+  const merged = incomingDraft ? [incomingDraft, ...cliOnly] : cliOnly;
 
-    // If incoming has fewer messages than on disk (e.g. CLI added messages in the meantime),
-    // retain the longer/newer message chain!
-    const incomingMsgs = incoming.messages || [];
-    const prevMsgs = prev.messages || [];
-    if (prevMsgs.length > incomingMsgs.length) {
-      return {
-        ...incoming,
-        messages: prevMsgs,
-        updatedAt: prev.updatedAt || incoming.updatedAt,
-      };
-    }
-    return incoming;
-  });
-
-  // Preserve any sessions that exist on disk but were not passed by client
-  existing.sessions.forEach((s) => {
-    if (!merged.some((m) => m.id === s.id)) {
-      merged.push(s);
-    }
-  });
-
-  const finalActiveId = activeSessionId || existing.activeSessionId || merged[0]?.id;
+  const finalActiveId =
+    (activeSessionId && merged.some((s) => s.id === activeSessionId) ? activeSessionId : null) ||
+    existing.activeSessionId ||
+    merged[0]?.id ||
+    null;
 
   const payload = {
     activeSessionId: finalActiveId,
     updatedAt: Date.now(),
-    sessions: merged,
+    sessions: merged.length > 0 ? merged : [createDefaultSession()],
   };
 
   writeSessionsRaw(payload);

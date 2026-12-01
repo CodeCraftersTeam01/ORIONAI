@@ -267,6 +267,66 @@ function normalizeToolArgs(toolName, rawArgs = {}) {
   return args;
 }
 
+function buildEditHunk(originalText, target, replacement) {
+  const idx = originalText.indexOf(target);
+  const startLine = idx >= 0 ? originalText.slice(0, idx).split('\n').length : 1;
+  const oldLines = String(target).split('\n');
+  const newLines = String(replacement ?? '').split('\n');
+
+  // Trim unchanged prefix & suffix lines so only actual changed lines are marked +/-
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const lines = [];
+  const contextBefore = Math.max(0, prefix - 1);
+  for (let i = contextBefore; i < prefix; i++) {
+    lines.push({ type: 'context', oldLine: startLine + i, newLine: startLine + i, text: oldLines[i] });
+  }
+
+  const removedSlice = oldLines.slice(prefix, oldLines.length - suffix);
+  const addedSlice = newLines.slice(prefix, newLines.length - suffix);
+
+  removedSlice.forEach((text, i) => {
+    lines.push({ type: 'remove', oldLine: startLine + prefix + i, newLine: null, text });
+  });
+  addedSlice.forEach((text, i) => {
+    lines.push({ type: 'add', oldLine: null, newLine: startLine + prefix + i, text });
+  });
+
+  const suffixStartOld = oldLines.length - suffix;
+  const suffixStartNew = newLines.length - suffix;
+  for (let i = 0; i < Math.min(1, suffix); i++) {
+    lines.push({
+      type: 'context',
+      oldLine: startLine + suffixStartOld + i,
+      newLine: startLine + suffixStartNew + i,
+      text: oldLines[suffixStartOld + i],
+    });
+  }
+
+  return {
+    startLine: startLine + prefix,
+    added: addedSlice.length,
+    removed: removedSlice.length,
+    lines: lines.slice(0, 80),
+  };
+}
+
 /**
  * Executes a tool by name with arguments and returns formatted result
  */
@@ -337,12 +397,43 @@ export async function executeTool(name, rawArgs = {}) {
         if (!fs.existsSync(dir)) {
           fs.mkdirSync(dir, { recursive: true });
         }
-        fs.writeFileSync(fullPath, args.content || '', 'utf8');
+        const existed = fs.existsSync(fullPath);
+        const prevContent = existed ? fs.readFileSync(fullPath, 'utf8') : '';
+        const nextContent = args.content || '';
+        fs.writeFileSync(fullPath, nextContent, 'utf8');
         const stat = fs.statSync(fullPath);
+
+        let diff;
+        if (existed) {
+          const hunk = buildEditHunk(prevContent, prevContent, nextContent);
+          diff = { added: hunk.added, removed: hunk.removed, hunks: [hunk] };
+        } else {
+          const newLines = nextContent.split('\n');
+          diff = {
+            added: newLines.length,
+            removed: 0,
+            hunks: [
+              {
+                startLine: 1,
+                added: newLines.length,
+                removed: 0,
+                lines: newLines.slice(0, 60).map((text, i) => ({
+                  type: 'add',
+                  oldLine: null,
+                  newLine: i + 1,
+                  text,
+                })),
+              },
+            ],
+          };
+        }
+
         return {
           success: true,
           path: args.path,
           size_bytes: stat.size,
+          is_new: !existed,
+          diff,
           message: `Berhasil menulis ${stat.size} byte ke '${args.path}'.`,
         };
       }
@@ -357,6 +448,10 @@ export async function executeTool(name, rawArgs = {}) {
         // Pi Agent multi-edit support via edits[]
         if (Array.isArray(args.edits) && args.edits.length > 0) {
           let updatedContent = originalContent;
+          const hunks = [];
+          let totalAdded = 0;
+          let totalRemoved = 0;
+
           for (let i = 0; i < args.edits.length; i++) {
             const edit = args.edits[i];
             const target = edit.oldText || edit.old_str || edit.target_content;
@@ -365,12 +460,17 @@ export async function executeTool(name, rawArgs = {}) {
             if (!updatedContent.includes(target)) {
               return { error: `oldText ke-${i + 1} tidak ditemukan di file '${args.path}'. Pastikan teks cocok persis.` };
             }
+            const hunk = buildEditHunk(updatedContent, target, replacement);
+            hunks.push(hunk);
+            totalAdded += hunk.added;
+            totalRemoved += hunk.removed;
             updatedContent = updatedContent.replace(target, replacement);
           }
           fs.writeFileSync(fullPath, updatedContent, 'utf8');
           return {
             success: true,
             path: args.path,
+            diff: { added: totalAdded, removed: totalRemoved, hunks },
             message: `Berhasil menerapkan ${args.edits.length} perubahan di '${args.path}'.`,
           };
         }
@@ -394,25 +494,51 @@ export async function executeTool(name, rawArgs = {}) {
           };
         }
 
+        const hunk = buildEditHunk(originalContent, target, replacement);
         const updatedContent = originalContent.replace(target, replacement);
         fs.writeFileSync(fullPath, updatedContent, 'utf8');
         return {
           success: true,
           path: args.path,
+          diff: { added: hunk.added, removed: hunk.removed, hunks: [hunk] },
           message: `Berhasil mengubah target_content di file '${args.path}'.`,
         };
       }
 
       case 'delete_file': {
-        const fullPath = safetyGuard.resolveSafePath(args.path);
-        if (!fs.existsSync(fullPath)) {
-          return { error: `File tidak ditemukan: ${args.path}` };
+        const targetPaths = Array.isArray(args.paths) && args.paths.length > 0
+          ? args.paths.filter((p) => typeof p === 'string' && p.trim())
+          : (args.path && args.path.trim() ? [args.path.trim()] : []);
+
+        if (targetPaths.length === 0) {
+          return { error: "Gagal menjalankan tool 'delete_file': Path file tidak boleh kosong." };
         }
-        fs.unlinkSync(fullPath);
+
+        const deleted = [];
+        const missing = [];
+        for (const p of targetPaths) {
+          const fullPath = safetyGuard.resolveSafePath(p);
+          if (!fs.existsSync(fullPath)) {
+            missing.push(p);
+            continue;
+          }
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          deleted.push(p);
+        }
+
+        if (deleted.length === 0 && missing.length > 0) {
+          return { error: `File/folder tidak ditemukan: ${missing.join(', ')}` };
+        }
+
         return {
           success: true,
-          path: args.path,
-          message: `File '${args.path}' berhasil dihapus.`,
+          path: deleted.length === 1 ? deleted[0] : `${deleted.length} item`,
+          deleted,
+          missing,
+          message:
+            deleted.length === 1
+              ? `Berhasil menghapus '${deleted[0]}'.`
+              : `Berhasil menghapus ${deleted.length} item (${deleted.join(', ')}).`,
         };
       }
 

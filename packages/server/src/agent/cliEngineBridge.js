@@ -1,0 +1,1291 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import readline from 'readline';
+import { execSync, spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import { syncOrionProvidersToCli } from '../../../cli/src/syncOrionToEngine.js';
+import { findCliSessionFile } from '../services/cliStateSyncService.js';
+import { logger } from '../services/loggerService.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ENGINE_CLI_PATH = path.resolve(__dirname, '../../../cli/engine/packages/coding-agent/src/cli.ts');
+const IDLE_TTL_MS = 15 * 60 * 1000;
+
+const sessions = new Map();
+const pendingUiRequests = new Map();
+
+function removeHandleFromSessions(handle) {
+  for (const [k, v] of sessions.entries()) {
+    if (v === handle) {
+      sessions.delete(k);
+    }
+  }
+}
+
+function findExistingHandle(sessionId, effectiveRoot, resumeFile) {
+  const exactKey = `${sessionId}::${effectiveRoot}`;
+  const exact = sessions.get(exactKey);
+  if (exact && !exact.closed) return exact;
+
+  const rawId = typeof sessionId === 'string' && sessionId.startsWith('cli-')
+    ? sessionId.slice(4)
+    : sessionId;
+
+  const seen = new Set();
+  for (const h of sessions.values()) {
+    if (!h || h.closed || seen.has(h)) continue;
+    seen.add(h);
+    if ((rawId && h.cliSessionId === rawId) || (resumeFile && h.cliSessionFile === resumeFile)) {
+      return h;
+    }
+  }
+  return null;
+}
+
+function resolveBunBinary() {
+  const candidates = [
+    process.env.BUN_BIN,
+    path.join(os.homedir(), '.bun', 'bin', process.platform === 'win32' ? 'bun.exe' : 'bun'),
+    '/opt/homebrew/bin/bun',
+    '/usr/local/bin/bun',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const cmd = process.platform === 'win32' ? 'where bun' : 'which bun';
+    const resolved = execSync(cmd, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] })
+      .trim()
+      .split(/\r?\n/)[0];
+    if (resolved && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Bun not found
+  }
+  return null;
+}
+
+export function isCliEngineAvailable() {
+  return Boolean(resolveBunBinary() && fs.existsSync(ENGINE_CLI_PATH));
+}
+
+function slugifyProvider(name, fallbackId) {
+  const base = String(name || fallbackId || 'orion-ai')
+    .toLowerCase()
+    .replace(/\(official\)/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || String(fallbackId || 'orion-ai').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+}
+
+function stripModelEffortSuffix(modelId) {
+  return String(modelId || '').replace(/:(off|auto|minimal|min|low|medium|high|xhigh|max|inherit)$/i, '').trim();
+}
+
+function mapReasoningLevel(tier) {
+  const t = String(tier || 'medium').toLowerCase().trim();
+  if (t === 'min') return 'minimal';
+  if (t === 'ultra') return 'xhigh';
+  if (['off', 'auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(t)) return t;
+  return 'medium';
+}
+
+function resolveModelSelection(rawModel, customProvider) {
+  const modelStr = String(rawModel || 'orion').trim();
+
+  if (modelStr.includes('::')) {
+    const idx = modelStr.indexOf('::');
+    const provPart = modelStr.slice(0, idx).trim();
+    const modelId = stripModelEffortSuffix(modelStr.slice(idx + 2)) || 'orion';
+    if (provPart.startsWith('cli-')) {
+      return { provider: provPart.slice(4), modelId };
+    }
+    const matchedMod = customProvider?.models?.find((m) => m && m.id === modelId);
+    if (customProvider?.cliProviderId && (matchedMod?.fromCli || customProvider?.apiKey === '__cli_managed__')) {
+      return { provider: customProvider.cliProviderId, modelId };
+    }
+    const provider = customProvider
+      ? slugifyProvider(customProvider.name, customProvider.id || provPart)
+      : 'orion-ai';
+    return { provider, modelId };
+  }
+
+  if (customProvider) {
+    return {
+      provider: slugifyProvider(customProvider.name, customProvider.id || 'orion-ai'),
+      modelId: stripModelEffortSuffix(modelStr) || 'orion',
+    };
+  }
+
+  const cleanStr = stripModelEffortSuffix(modelStr) || 'orion';
+  const slashIdx = cleanStr.indexOf('/');
+  if (slashIdx > 0) {
+    const maybeProv = cleanStr.slice(0, slashIdx);
+    const knownSlugs = new Set(['orion', 'orion-ai', 'openai-codex', 'anthropic', 'openrouter', 'deepseek', 'zai', 'google']);
+    if (knownSlugs.has(maybeProv)) {
+      return {
+        provider: maybeProv,
+        modelId: cleanStr.slice(slashIdx + 1),
+      };
+    }
+  }
+
+  return { provider: 'orion-ai', modelId: cleanStr };
+}
+
+function mapToolName(name) {
+  const lower = String(name || '').toLowerCase();
+  if (lower === 'read') return 'read_file';
+  if (lower === 'write') return 'write_file';
+  if (lower === 'edit') return 'edit_file';
+  if (lower === 'bash') return 'run_command';
+  if (lower === 'grep') return 'grep_search';
+  if (lower === 'find') return 'find_files';
+  return name || 'tool';
+}
+
+export function preparePromptPayload(message, attachments = []) {
+  let finalMessage = String(message || '').trim();
+  const images = [];
+  const textNotes = [];
+
+  if (Array.isArray(attachments)) {
+    for (const att of attachments) {
+      if (!att || typeof att !== 'object') continue;
+      const isImg = att.type === 'image' || att.category === 'image' || String(att.mimeType || '').startsWith('image/');
+      if (isImg && typeof att.data === 'string' && att.data.trim()) {
+        const raw = att.data.trim();
+        const dataUrlMatch = raw.match(/^data:([^;]+);base64,(.+)$/s);
+        const mimeType = dataUrlMatch ? dataUrlMatch[1] : (att.mimeType || 'image/jpeg');
+        const base64Data = dataUrlMatch ? dataUrlMatch[2].replace(/\s+/g, '') : raw;
+        if (base64Data) {
+          images.push({ type: 'image', data: base64Data, mimeType });
+        }
+      } else if (typeof att.content === 'string' && att.content.trim()) {
+        textNotes.push(`[Lampiran: ${att.name || 'file'}]\n\`\`\`\n${att.content.slice(0, 12000)}\n\`\`\``);
+      }
+    }
+  }
+
+  if (textNotes.length > 0) {
+    finalMessage = finalMessage ? `${finalMessage}\n\n${textNotes.join('\n\n')}` : textNotes.join('\n\n');
+  }
+  if (!finalMessage && images.length > 0) {
+    finalMessage = 'Tolong analisis gambar yang dilampirkan ini.';
+  }
+
+  return { message: finalMessage, images };
+}
+
+function parseUnifiedDiff(diffText) {
+  if (!diffText || typeof diffText !== 'string') return null;
+  const rawLines = diffText.split(/\r?\n/);
+  const hunks = [];
+  let currentHunk = null;
+  let oldLine = 1;
+  let newLine = 1;
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const line of rawLines) {
+    const headerMatch = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+    if (headerMatch) {
+      oldLine = parseInt(headerMatch[1], 10);
+      newLine = parseInt(headerMatch[2], 10);
+      currentHunk = { startLine: newLine, added: 0, removed: 0, lines: [] };
+      hunks.push(currentHunk);
+      continue;
+    }
+    if (!currentHunk) continue;
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      currentHunk.lines.push({ type: 'add', oldLine: null, newLine: newLine++, text: line.slice(1) });
+      currentHunk.added += 1;
+      totalAdded += 1;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      currentHunk.lines.push({ type: 'remove', oldLine: oldLine++, newLine: null, text: line.slice(1) });
+      currentHunk.removed += 1;
+      totalRemoved += 1;
+    } else if (line.startsWith(' ')) {
+      currentHunk.lines.push({ type: 'context', oldLine: oldLine++, newLine: newLine++, text: line.slice(1) });
+    }
+  }
+
+  if (hunks.length === 0 || (totalAdded === 0 && totalRemoved === 0)) return null;
+  return { added: totalAdded, removed: totalRemoved, hunks };
+}
+
+function extractToolText(resultObj) {
+  if (!resultObj) return '';
+  if (typeof resultObj === 'string') return resultObj;
+  if (Array.isArray(resultObj.content)) {
+    return resultObj.content
+      .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('\n');
+  }
+  if (typeof resultObj.text === 'string') return resultObj.text;
+  try {
+    return JSON.stringify(resultObj, null, 2);
+  } catch {
+    return String(resultObj);
+  }
+}
+
+function extractSwarmDetails(rawResult, args) {
+  const details = rawResult?.details;
+  const progressList = Array.isArray(details?.progress) ? details.progress : [];
+  const resultsList = Array.isArray(details?.results) ? details.results : [];
+  const argTasks = Array.isArray(args?.tasks) ? args.tasks : [];
+
+  if (progressList.length === 0 && resultsList.length === 0) return null;
+
+  const byId = new Map();
+  const order = [];
+
+  const ensureWorker = (idx, id, fallback = {}) => {
+    const key = id || `worker-${idx + 1}`;
+    if (!byId.has(key)) {
+      const taskArg = argTasks[idx] || {};
+      const entry = {
+        index: idx,
+        id: key,
+        agent: fallback.agent || taskArg.agent || 'task',
+        status: 'pending',
+        isolated: Boolean(fallback.isolated ?? taskArg.isolated ?? args?.isolated),
+        assignment: fallback.assignment || taskArg.task || args?.task || '',
+        currentTool: null,
+        lastIntent: null,
+        stage: null,
+        completionPercent: null,
+        streamingKind: null,
+        toolCount: 0,
+        durationMs: 0,
+        output: '',
+        error: '',
+        worktree: null,
+      };
+      byId.set(key, entry);
+      order.push(entry);
+    }
+    return byId.get(key);
+  };
+
+  progressList.forEach((p, i) => {
+    if (!p || typeof p !== 'object') return;
+    const idx = typeof p.index === 'number' ? p.index : i;
+    const w = ensureWorker(idx, p.id || p.name, {
+      agent: p.agent,
+      assignment: p.assignment || p.description || p.task,
+      isolated: p.isolated,
+    });
+    if (p.status) w.status = p.status;
+    if (p.currentTool !== undefined) w.currentTool = p.currentTool;
+    if (p.lastIntent) w.lastIntent = p.lastIntent;
+    if (p.stage) w.stage = p.stage;
+    if (typeof p.completionPercent === 'number') w.completionPercent = p.completionPercent;
+    if (p.streaming?.kind) {
+      w.streamingKind = p.streaming.kind;
+      if (p.streaming.intent && !w.lastIntent) w.lastIntent = p.streaming.intent;
+      if (p.streaming.tool && !w.currentTool) w.currentTool = p.streaming.tool;
+    }
+    if (typeof p.toolCount === 'number') w.toolCount = p.toolCount;
+    if (typeof p.durationMs === 'number') w.durationMs = p.durationMs;
+    if (p.retryFailure?.errorMessage) w.error = p.retryFailure.errorMessage;
+  });
+
+  resultsList.forEach((r, i) => {
+    if (!r || typeof r !== 'object') return;
+    const idx = typeof r.index === 'number' ? r.index : i;
+    const w = ensureWorker(idx, r.id, {
+      agent: r.agent,
+      assignment: r.assignment || r.task || r.description,
+      isolated: Boolean(r.worktree || r.branch || r.patchApplied),
+    });
+    w.status = r.aborted ? 'aborted' : r.exitCode === 0 ? 'completed' : 'failed';
+    if (r.lastIntent) w.lastIntent = r.lastIntent;
+    if (typeof r.durationMs === 'number') w.durationMs = r.durationMs;
+    if (typeof r.output === 'string') w.output = r.output.slice(0, 4000);
+    if (typeof r.error === 'string' && r.error) w.error = r.error;
+    else if (r.exitCode !== 0 && r.stderr) w.error = String(r.stderr).slice(0, 1000);
+    if (r.worktree || r.branch) w.worktree = r.branch || r.worktree;
+    if (w.status === 'completed') w.completionPercent = 100;
+  });
+
+  order.sort((a, b) => a.index - b.index);
+  const total = order.length;
+  const completed = order.filter((w) => w.status === 'completed').length;
+  const failed = order.filter((w) => w.status === 'failed' || w.status === 'aborted').length;
+  const running = order.filter((w) => w.status === 'running' || w.status === 'pending').length;
+  const rawTitle = String(args?.context || args?.task || details?.projectAgentsDir || '').split('\n')[0].trim();
+
+  return {
+    title: rawTitle.length > 72 ? `${rawTitle.slice(0, 72)}…` : rawTitle,
+    total,
+    running,
+    completed,
+    failed,
+    isolatedCount: order.filter((w) => w.isolated || w.worktree).length,
+    workers: order,
+  };
+}
+
+function formatToolResultForUi(mappedTool, rawResult, isError, args) {
+  const text = extractToolText(rawResult);
+  const diffStr = rawResult?.details?.diff;
+  const parsedDiff = parseUnifiedDiff(diffStr);
+  const filePath = args?.path || args?.file_path || rawResult?.details?.path || '';
+  const swarm = mappedTool === 'task' ? extractSwarmDetails(rawResult, args) : extractSwarmDetails(rawResult, args);
+
+  if (isError) {
+    return {
+      path: filePath || undefined,
+      error: text || 'Tool execution failed.',
+      ...(swarm ? { swarm } : {}),
+    };
+  }
+
+  if (parsedDiff) {
+    return {
+      path: filePath || undefined,
+      diff: parsedDiff,
+      message: text || undefined,
+      ...(swarm ? { swarm } : {}),
+    };
+  }
+
+  if (mappedTool === 'run_command') {
+    return {
+      stdout: text,
+      ...(swarm ? { swarm } : {}),
+    };
+  }
+
+  return {
+    path: filePath || undefined,
+    content: text,
+    ...(swarm ? { swarm } : {}),
+  };
+}
+
+class RpcSessionHandle {
+  constructor(key, workspaceRoot, extraEnv = {}, resumeFile = null) {
+    this.key = key;
+    this.workspaceRoot = workspaceRoot;
+    this.extraEnv = extraEnv;
+    this.resumeFile = resumeFile;
+    this.cliSessionId = null;
+    this.cliSessionFile = resumeFile || null;
+    this.lastModelKey = null;
+    this.lastThinkingLevel = null;
+    this.needsAbortBeforeNextPrompt = false;
+    this.child = null;
+    this.rl = null;
+    this.cmdSeq = 0;
+    this.pendingCommands = new Map();
+    this.activeTurn = null;
+    this.activeBtw = null;
+    this.queue = Promise.resolve();
+    this.idleTimer = null;
+    this.closed = false;
+  }
+
+  touchIdleTimer() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.dispose();
+    }, IDLE_TTL_MS);
+  }
+
+  ensureStarted() {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      this.touchIdleTimer();
+      return;
+    }
+
+    const bunBin = resolveBunBinary();
+    if (!bunBin || !fs.existsSync(ENGINE_CLI_PATH)) {
+      throw new Error('Orion CLI Engine atau runtime Bun tidak ditemukan.');
+    }
+
+    try {
+      syncOrionProvidersToCli();
+    } catch (err) {
+      logger.warn(`CLI engine sync warning: ${err.message}`);
+    }
+
+    const cwd = this.workspaceRoot && fs.existsSync(this.workspaceRoot)
+      ? this.workspaceRoot
+      : process.cwd();
+
+    this.closed = false;
+    const spawnArgs = [ENGINE_CLI_PATH, '--mode=rpc', '--cwd', cwd];
+    if (this.resumeFile && fs.existsSync(this.resumeFile)) {
+      spawnArgs.push('--resume', this.resumeFile);
+    }
+    this.child = spawn(bunBin, spawnArgs, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        ...this.extraEnv,
+        PI_CONFIG_DIR: process.env.PI_CONFIG_DIR || '.orion-cli',
+      },
+    });
+
+    this.rl = readline.createInterface({ input: this.child.stdout });
+    this.rl.on('line', (line) => this.handleLine(line));
+
+    this.child.stderr.on('data', (chunk) => {
+      const msg = chunk.toString('utf8').trim();
+      if (msg) {
+        logger.debug?.(`[Orion CLI RPC stderr] ${msg}`);
+      }
+    });
+
+    this.child.on('exit', (code, signal) => {
+      this.cleanupPending(`Orion CLI RPC process exited (${code ?? signal ?? 'unknown'})`);
+      removeHandleFromSessions(this);
+    });
+
+    this.child.on('error', (err) => {
+      this.cleanupPending(`Orion CLI RPC error: ${err.message}`);
+      removeHandleFromSessions(this);
+    });
+
+    // Enable delta updates and structured ask dialogs
+    this.writeCommand({ id: 'init-filter', type: 'set_event_filter', events: null, messageUpdates: 'delta' }).catch(() => {});
+    this.writeCommand({ id: 'init-ask', type: 'set_ask_dialog', enabled: true }).catch(() => {});
+    this.touchIdleTimer();
+  }
+
+  cleanupPending(reason) {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    for (const [id, entry] of this.pendingCommands.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      this.pendingCommands.delete(id);
+    }
+    if (this.activeTurn) {
+      const turn = this.activeTurn;
+      this.activeTurn = null;
+      turn.reject(new Error(reason));
+    }
+    if (this.activeBtw) {
+      const btw = this.activeBtw;
+      this.activeBtw = null;
+      btw.reject(new Error(reason));
+    }
+  }
+
+  dispose() {
+    this.closed = true;
+    this.cleanupPending('Orion CLI RPC session closed due to inactivity');
+    try {
+      this.rl?.close();
+    } catch {}
+    try {
+      if (this.child && !this.child.killed) {
+        this.child.kill('SIGTERM');
+      }
+    } catch {}
+    removeHandleFromSessions(this);
+  }
+
+  writeRaw(payload) {
+    if (!this.child || !this.child.stdin || this.child.stdin.destroyed) {
+      throw new Error('Orion CLI RPC stdin is not writable.');
+    }
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  writeCommand(payload, timeoutMs = 15000) {
+    const id = payload.id || `cmd-${++this.cmdSeq}`;
+    const frame = { ...payload, id };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingCommands.delete(id);
+        reject(new Error(`RPC command '${frame.type}' timed out`));
+      }, timeoutMs);
+      this.pendingCommands.set(id, { resolve, reject, timer });
+      try {
+        this.writeRaw(frame);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingCommands.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  handleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let frame;
+    try {
+      frame = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    if (frame.type === 'response' && frame.id && this.pendingCommands.has(frame.id)) {
+      const pending = this.pendingCommands.get(frame.id);
+      clearTimeout(pending.timer);
+      this.pendingCommands.delete(frame.id);
+      if (frame.success === false) {
+        pending.reject(new Error(frame.error || `RPC command '${frame.command}' failed`));
+      } else {
+        pending.resolve(frame);
+      }
+      return;
+    }
+
+    if (frame.type === 'response' && this.activeTurn && this.activeTurn.promptId === frame.id && frame.success === false) {
+      const turn = this.activeTurn;
+      const errMsg = frame.error || 'Prompt rejected by Orion CLI Engine';
+      if (/already processing/i.test(errMsg) && !turn.retriedWithAbort) {
+        turn.retriedWithAbort = true;
+        const retryId = `prompt-${++this.cmdSeq}`;
+        turn.promptId = retryId;
+        try {
+          const retryPayload = { id: retryId, type: 'abort_and_prompt', message: turn.message };
+          if (Array.isArray(turn.images) && turn.images.length > 0) {
+            retryPayload.images = turn.images;
+          }
+          this.writeRaw(retryPayload);
+          return;
+        } catch {}
+      }
+      this.activeTurn = null;
+      turn.reject(new Error(errMsg));
+      return;
+    }
+
+    if (frame.type === 'extension_ui_request') {
+      this.handleUiRequest(frame);
+      return;
+    }
+
+    if (frame.type === 'btw_delta' || frame.type === 'btw_record') {
+      const btw = this.activeBtw;
+      if (btw) {
+        btw.onEvent?.(frame);
+        if (frame.type === 'btw_record' && frame.record) {
+          const rec = frame.record;
+          if (!btw.recordId && rec.id) {
+            btw.recordId = rec.id;
+          }
+          const latest = Array.isArray(rec.followUps) && rec.followUps.length > 0
+            ? rec.followUps[rec.followUps.length - 1]
+            : rec;
+          if (latest && ['complete', 'error', 'cancelled'].includes(latest.status)) {
+            this.activeBtw = null;
+            btw.resolve(rec);
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.activeTurn) {
+      this.handleTurnFrame(frame, this.activeTurn);
+    }
+  }
+
+  handleUiRequest(frame) {
+    const turn = this.activeTurn;
+    if (!turn) return;
+
+    if (frame.method === 'notify') {
+      return;
+    }
+
+    if (frame.method === 'cancel' && frame.targetId) {
+      pendingUiRequests.delete(frame.targetId);
+      return;
+    }
+
+    if (frame.method === 'ask' && Array.isArray(frame.questions) && frame.questions.length > 0) {
+      const firstQ = frame.questions[0];
+      const options = (firstQ.options || []).map((o) => (typeof o === 'string' ? o : o.label)).filter(Boolean);
+      const toolCallId = frame.id;
+
+      pendingUiRequests.set(toolCallId, (payload) => {
+        const chosen = typeof payload === 'object' ? payload.selected : (payload ? options[0] : undefined);
+        const cancelled = typeof payload === 'object' ? Boolean(payload.cancelled) : !payload;
+        if (cancelled || !chosen) {
+          this.writeRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true });
+          return;
+        }
+        const answers = frame.questions.map((q, idx) => {
+          const qOpts = (q.options || []).map((o) => (typeof o === 'string' ? o : o.label));
+          if (idx === 0) {
+            const matched = qOpts.includes(chosen);
+            return {
+              id: q.id,
+              selectedOptions: matched ? [chosen] : [],
+              ...(matched ? {} : { customInput: chosen }),
+            };
+          }
+          const fallbackOpt = qOpts[q.recommended ?? 0] || qOpts[0];
+          return { id: q.id, selectedOptions: fallbackOpt ? [fallbackOpt] : [] };
+        });
+        this.writeRaw({ type: 'extension_ui_response', id: frame.id, answers });
+      });
+
+      turn.onEvent?.({
+        type: 'tool_call_start',
+        toolCallId,
+        tool: 'ask_user',
+        args: { question: firstQ.question, options },
+        needsApproval: true,
+        step: turn.step || 1,
+      });
+      turn.onEvent?.({
+        type: 'tool_call_waiting_choice',
+        toolCallId,
+        question: firstQ.question,
+        options,
+      });
+      return;
+    }
+
+    if (frame.method === 'select' || frame.method === 'confirm' || frame.method === 'input') {
+      const toolCallId = frame.id;
+      const options =
+        frame.method === 'confirm'
+          ? ['Ya, lanjutkan', 'Tidak, batalkan']
+          : Array.isArray(frame.options)
+            ? frame.options
+            : [];
+
+      pendingUiRequests.set(toolCallId, (payload) => {
+        const cancelled = typeof payload === 'object' ? Boolean(payload.cancelled) : payload === false;
+        const selected = typeof payload === 'object' ? payload.selected : '';
+
+        if (frame.method === 'confirm') {
+          const confirmed = typeof payload === 'boolean'
+            ? payload
+            : !cancelled && !String(selected).toLowerCase().includes('tidak');
+          this.writeRaw({ type: 'extension_ui_response', id: frame.id, confirmed });
+          return;
+        }
+
+        if (cancelled) {
+          this.writeRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true });
+        } else {
+          this.writeRaw({ type: 'extension_ui_response', id: frame.id, value: String(selected || options[0] || '') });
+        }
+      });
+
+      const question = frame.title || frame.message || 'Konfirmasi diperlukan';
+      turn.onEvent?.({
+        type: 'tool_call_start',
+        toolCallId,
+        tool: 'ask_user',
+        args: { question, options },
+        needsApproval: true,
+        step: turn.step || 1,
+      });
+      turn.onEvent?.({
+        type: 'tool_call_waiting_choice',
+        toolCallId,
+        question,
+        options,
+      });
+    }
+  }
+
+  handleTurnFrame(frame, turn) {
+    const emit = (ev) => turn.onEvent?.(ev);
+
+    switch (frame.type) {
+      case 'turn_start': {
+        turn.step += 1;
+        emit({ type: 'agent_step', step: turn.step });
+        break;
+      }
+      case 'message_update': {
+        const ev = frame.assistantMessageEvent;
+        if (!ev) break;
+        if (ev.type === 'thinking_start') {
+          turn.thoughtStartedAt = Date.now();
+          turn.thoughtBuffer = '';
+          emit({ type: 'agent_thought_start', step: turn.step || 1, startedAt: turn.thoughtStartedAt });
+        } else if (ev.type === 'thinking_delta' && ev.delta) {
+          turn.thoughtBuffer += ev.delta;
+          emit({ type: 'agent_thought_chunk', step: turn.step || 1, chunk: ev.delta });
+        } else if (ev.type === 'thinking_end') {
+          const durationMs = turn.thoughtStartedAt ? Date.now() - turn.thoughtStartedAt : 0;
+          emit({
+            type: 'agent_thought_done',
+            step: turn.step || 1,
+            thought: ev.content || turn.thoughtBuffer,
+            durationMs,
+          });
+        } else if (ev.type === 'text_delta' && ev.delta) {
+          turn.textBuffer += ev.delta;
+          emit({ type: 'agent_chunk', step: turn.step || 1, chunk: ev.delta });
+        } else if (ev.type === 'error' && ev.error?.errorMessage) {
+          turn.errorMessage = ev.error.errorMessage;
+        }
+        break;
+      }
+      case 'tool_execution_start': {
+        const mappedTool = mapToolName(frame.toolName);
+        const toolMeta = {
+          tool: mappedTool,
+          args: frame.args || {},
+          startedAt: Date.now(),
+        };
+        turn.tools.set(frame.toolCallId, toolMeta);
+        emit({
+          type: 'tool_call_start',
+          toolCallId: frame.toolCallId,
+          tool: mappedTool,
+          args: frame.args || {},
+          reason: frame.intent || undefined,
+          step: turn.step || 1,
+        });
+        break;
+      }
+      case 'tool_execution_update': {
+        const meta = turn.tools.get(frame.toolCallId) || { tool: mapToolName(frame.toolName), args: frame.args || {}, startedAt: Date.now() };
+        const uiResult = formatToolResultForUi(meta.tool, frame.partialResult, false, meta.args);
+        emit({
+          type: 'tool_call_update',
+          toolCallId: frame.toolCallId,
+          tool: meta.tool,
+          result: uiResult,
+        });
+        break;
+      }
+      case 'tool_execution_end': {
+        const meta = turn.tools.get(frame.toolCallId) || { tool: mapToolName(frame.toolName), args: {}, startedAt: Date.now() };
+        const durationMs = Math.max(1, Date.now() - meta.startedAt);
+        const durationSec = (durationMs / 1000).toFixed(1);
+        const uiResult = formatToolResultForUi(meta.tool, frame.result, Boolean(frame.isError), meta.args);
+        emit({
+          type: 'tool_call_complete',
+          toolCallId: frame.toolCallId,
+          tool: meta.tool,
+          result: uiResult,
+          isError: Boolean(frame.isError),
+          durationMs,
+          durationSec,
+        });
+        break;
+      }
+      case 'prompt_result': {
+        if (frame.id && turn.promptId && frame.id !== turn.promptId) break;
+        if (frame.status === 'error') {
+          const msg = frame.error?.message || turn.errorMessage || 'Orion CLI Engine mengembalikan error.';
+          this.activeTurn = null;
+          turn.reject(new Error(msg));
+        } else if (frame.status === 'aborted' || !turn.ended) {
+          if (turn.ended || frame.status === 'aborted') {
+            this.activeTurn = null;
+            turn.resolve({
+              finalResponse: turn.textBuffer,
+              steps: turn.step || 1,
+              cliSessionId: this.cliSessionId ? `cli-${this.cliSessionId}` : null,
+              cliSessionFile: this.cliSessionFile,
+            });
+          }
+        }
+        break;
+      }
+      case 'agent_end': {
+        turn.ended = true;
+        if (turn.errorMessage && !turn.textBuffer) {
+          this.activeTurn = null;
+          turn.reject(new Error(turn.errorMessage));
+          return;
+        }
+        const sessionMeta = {
+          cliSessionId: this.cliSessionId ? `cli-${this.cliSessionId}` : null,
+          cliSessionFile: this.cliSessionFile,
+        };
+        emit({
+          type: 'agent_done',
+          finalResponse: turn.textBuffer,
+          steps: turn.step || 1,
+          ...sessionMeta,
+        });
+        this.activeTurn = null;
+        turn.resolve({ finalResponse: turn.textBuffer, steps: turn.step || 1, ...sessionMeta });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  enqueueTurn(fn) {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  seedStateFromResponse(stateData) {
+    if (!stateData || typeof stateData !== 'object') return;
+    if (stateData.sessionId) this.cliSessionId = stateData.sessionId;
+    if (stateData.sessionFile) this.cliSessionFile = stateData.sessionFile;
+    if (stateData.model?.provider && stateData.model?.id) {
+      this.lastModelKey = `${stateData.model.provider}/${stateData.model.id}`;
+    }
+    if (stateData.thinkingLevel) {
+      this.lastThinkingLevel = String(stateData.thinkingLevel).toLowerCase();
+    }
+    if (this.cliSessionId) {
+      sessions.set(`cli-${this.cliSessionId}::${this.workspaceRoot}`, this);
+    }
+  }
+
+  runTurn({ message, images = [], model, reasoningTier, customProvider, signal, onEvent }) {
+    return this.enqueueTurn(async () => {
+      this.ensureStarted();
+
+      if (!this.cliSessionId || !this.lastModelKey || !this.lastThinkingLevel) {
+        try {
+          const stateResp = await this.writeCommand({ type: 'get_state' }, 5000);
+          this.seedStateFromResponse(stateResp?.data);
+        } catch {}
+      }
+      if (this.cliSessionId) {
+        sessions.set(`cli-${this.cliSessionId}::${this.workspaceRoot}`, this);
+      }
+
+      const { provider, modelId } = resolveModelSelection(model, customProvider);
+      const targetModelKey = `${provider}/${modelId}`;
+      if (targetModelKey !== this.lastModelKey) {
+        try {
+          await this.writeCommand({ type: 'set_model', provider, modelId }, 10000);
+          this.lastModelKey = targetModelKey;
+        } catch (err) {
+          logger.debug?.(`set_model (${targetModelKey}) fallback note: ${err.message}`);
+        }
+      }
+
+      const thinkingLevel = mapReasoningLevel(reasoningTier);
+      if (thinkingLevel !== this.lastThinkingLevel) {
+        try {
+          await this.writeCommand({ type: 'set_thinking_level', level: thinkingLevel }, 5000);
+          this.lastThinkingLevel = thinkingLevel;
+        } catch (err) {
+          logger.debug?.(`set_thinking_level (${thinkingLevel}) fallback note: ${err.message}`);
+        }
+      }
+
+      const promptId = `prompt-${++this.cmdSeq}`;
+      const cmdType = this.needsAbortBeforeNextPrompt ? 'abort_and_prompt' : 'prompt';
+      this.needsAbortBeforeNextPrompt = false;
+      onEvent?.({ type: 'agent_start' });
+
+      return await new Promise((resolve, reject) => {
+        const turn = {
+          promptId,
+          message,
+          images,
+          retriedWithAbort: cmdType === 'abort_and_prompt',
+          step: 0,
+          textBuffer: '',
+          thoughtBuffer: '',
+          thoughtStartedAt: null,
+          errorMessage: null,
+          ended: false,
+          tools: new Map(),
+          onEvent,
+          resolve: (val) => {
+            cleanupAbort();
+            resolve(val);
+          },
+          reject: (err) => {
+            cleanupAbort();
+            reject(err);
+          },
+        };
+
+        const onAbort = () => {
+          this.needsAbortBeforeNextPrompt = true;
+          this.writeCommand({ type: 'abort' }, 5000).catch(() => {
+            this.dispose();
+          });
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          this.activeTurn = null;
+          turn.reject(err);
+        };
+
+        const cleanupAbort = () => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+        };
+
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        this.activeTurn = turn;
+        try {
+          const promptFrame = { id: promptId, type: cmdType, message };
+          if (Array.isArray(images) && images.length > 0) {
+            promptFrame.images = images;
+          }
+          this.writeRaw(promptFrame);
+        } catch (err) {
+          this.activeTurn = null;
+          turn.reject(err);
+        }
+      });
+    });
+  }
+}
+
+export function resolveCliUiRequest(toolCallId, payload) {
+  const resolver = pendingUiRequests.get(toolCallId);
+  if (!resolver) return false;
+  pendingUiRequests.delete(toolCallId);
+  resolver(payload);
+  return true;
+}
+
+export async function abortCliEngineSession(sessionId = 'default', workspaceRoot = process.cwd()) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const exactKey = `${sessionId}::${effectiveRoot}`;
+  const rawId = typeof sessionId === 'string' && sessionId.startsWith('cli-')
+    ? sessionId.slice(4)
+    : sessionId;
+  let aborted = false;
+  const seen = new Set();
+
+  for (const [k, handle] of sessions.entries()) {
+    if (!handle || seen.has(handle)) continue;
+    const matched = k === exactKey || k.startsWith(`${sessionId}::`) || (rawId && handle.cliSessionId === rawId);
+    if (matched) {
+      seen.add(handle);
+      handle.needsAbortBeforeNextPrompt = true;
+      try {
+        await handle.writeCommand({ type: 'abort' }, 4000);
+      } catch {
+        handle.dispose();
+      }
+      if (handle.activeTurn) {
+        const turn = handle.activeTurn;
+        handle.activeTurn = null;
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        turn.reject(err);
+      }
+      aborted = true;
+    }
+  }
+  return aborted;
+}
+
+export function getActiveCliSessions() {
+  const active = [];
+  const seen = new Set();
+  for (const [key, handle] of sessions.entries()) {
+    if (!handle || seen.has(handle)) continue;
+    if (handle.activeTurn) {
+      seen.add(handle);
+      const sep = key.indexOf('::');
+      active.push({
+        sessionId: sep !== -1 ? key.slice(0, sep) : key,
+        cliSessionId: handle.cliSessionId ? `cli-${handle.cliSessionId}` : null,
+        step: handle.activeTurn.step || 1,
+      });
+    }
+  }
+  return active;
+}
+
+function getOrCreateHandle({ sessionId = 'default', workspaceRoot, orionApiKey = null } = {}) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const key = `${sessionId}::${effectiveRoot}`;
+  const resumeFile = findCliSessionFile(sessionId);
+  let handle = findExistingHandle(sessionId, effectiveRoot, resumeFile);
+  if (handle) {
+    sessions.set(key, handle);
+    return handle;
+  }
+  const extraEnv = {};
+  if (orionApiKey && typeof orionApiKey === 'string' && orionApiKey.trim() && orionApiKey.trim() !== '__cli_managed__') {
+    extraEnv.ORION_API_KEY = orionApiKey.trim();
+  }
+  handle = new RpcSessionHandle(key, effectiveRoot, extraEnv, resumeFile);
+  sessions.set(key, handle);
+  return handle;
+}
+
+export async function runCliEngineTurn({
+  sessionId = 'default',
+  message,
+  attachments = [],
+  model = 'orion',
+  reasoningTier = 'medium',
+  customProvider = null,
+  orionApiKey = null,
+  workspaceRoot,
+  signal,
+  onEvent,
+}) {
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  const { message: preparedMessage, images } = preparePromptPayload(message, attachments);
+  return await handle.runTurn({
+    message: preparedMessage,
+    images,
+    model,
+    reasoningTier,
+    customProvider,
+    signal,
+    onEvent,
+  });
+}
+
+export async function warmCliEngineSession({
+  sessionId = 'default',
+  orionApiKey = null,
+  workspaceRoot,
+} = {}) {
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  if (!handle.cliSessionId) {
+    handle.writeCommand({ type: 'get_state' }, 8000)
+      .then((resp) => handle.seedStateFromResponse(resp?.data))
+      .catch(() => {});
+  }
+  return true;
+}
+
+export async function runCliEngineBtw({
+  sessionId = 'default',
+  workspaceRoot,
+  question,
+  recordId,
+  model = 'orion',
+  reasoningTier = 'medium',
+  customProvider = null,
+  orionApiKey = null,
+  signal,
+  onEvent,
+}) {
+  const trimmed = typeof question === 'string' ? question.trim() : '';
+  if (!trimmed) throw new Error('Pertanyaan /btw tidak boleh kosong.');
+
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+
+  if (!handle.cliSessionId || !handle.lastModelKey) {
+    try {
+      const stateResp = await handle.writeCommand({ type: 'get_state' }, 5000);
+      handle.seedStateFromResponse(stateResp?.data);
+    } catch {}
+  }
+
+  if (!handle.activeTurn && !handle.lastModelKey) {
+    const { provider, modelId } = resolveModelSelection(model, customProvider);
+    try {
+      await handle.writeCommand({ type: 'set_model', provider, modelId }, 8000);
+      handle.lastModelKey = `${provider}/${modelId}`;
+    } catch {}
+  }
+
+  if (handle.activeBtw) {
+    try {
+      await handle.writeCommand({ type: 'btw_cancel', ...(handle.activeBtw.recordId ? { recordId: handle.activeBtw.recordId } : {}) }, 3000);
+    } catch {}
+    handle.activeBtw = null;
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let onAbort = null;
+    const cleanupAbort = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const btwState = {
+      recordId: recordId || null,
+      onEvent,
+      resolve: (rec) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        resolve(rec);
+      },
+      reject: (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      },
+    };
+    handle.activeBtw = btwState;
+
+    onAbort = () => {
+      handle.writeCommand(
+        { type: 'btw_cancel', ...(btwState.recordId ? { recordId: btwState.recordId } : {}) },
+        3000,
+      ).catch(() => {});
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    const payload = { type: 'btw', question: trimmed };
+    if (recordId) payload.recordId = recordId;
+
+    handle.writeCommand(payload, 20000)
+      .then((resp) => {
+        const rec = resp?.data?.record;
+        if (rec?.id && !btwState.recordId) {
+          btwState.recordId = rec.id;
+        }
+      })
+      .catch((err) => {
+        if (handle.activeBtw === btwState) {
+          handle.activeBtw = null;
+        }
+        btwState.reject(err);
+      });
+  });
+}
+
+export async function cancelCliEngineBtw({ sessionId = 'default', workspaceRoot, recordId } = {}) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const handle = findExistingHandle(sessionId, effectiveRoot, findCliSessionFile(sessionId));
+  if (!handle || handle.closed) return false;
+  try {
+    const resp = await handle.writeCommand({ type: 'btw_cancel', ...(recordId ? { recordId } : {}) }, 4000);
+    return Boolean(resp?.data?.cancelled);
+  } catch {
+    return false;
+  }
+}
+
+export async function getCliEngineBtwHistory({ sessionId = 'default', workspaceRoot, orionApiKey = null } = {}) {
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const resp = await handle.writeCommand({ type: 'get_btw_history' }, 8000);
+  return Array.isArray(resp?.data?.records) ? resp.data.records : [];
+}
+
+export async function runCliEngineCommand({
+  sessionId = 'default',
+  workspaceRoot,
+  command,
+  args = '',
+  orionApiKey = null,
+} = {}) {
+  const cmd = String(command || '').trim().toLowerCase().replace(/^\//, '');
+  const trimmedArgs = String(args || '').trim();
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+
+  let rpcPayload;
+  let timeoutMs = 15000;
+  switch (cmd) {
+    case 'compact':
+      rpcPayload = { type: 'compact', ...(trimmedArgs ? { customInstructions: trimmedArgs } : {}) };
+      timeoutMs = 45000;
+      break;
+    case 'stats':
+    case 'usage':
+    case 'session':
+      rpcPayload = { type: 'get_session_stats' };
+      break;
+    case 'rename':
+      if (!trimmedArgs) throw new Error('Gunakan: /rename <nama baru>');
+      rpcPayload = { type: 'set_session_name', name: trimmedArgs };
+      break;
+    case 'fork':
+      rpcPayload = { type: 'fork' };
+      timeoutMs = 20000;
+      break;
+    case 'handoff':
+      rpcPayload = { type: 'handoff', ...(trimmedArgs ? { customInstructions: trimmedArgs } : {}) };
+      timeoutMs = 45000;
+      break;
+    case 'export':
+      rpcPayload = { type: 'export_html' };
+      timeoutMs = 20000;
+      break;
+    case 'fast':
+      rpcPayload = { type: 'set_fast_mode', enabled: trimmedArgs === 'off' ? false : true };
+      break;
+    case 'slow':
+      rpcPayload = { type: 'set_slow_mode', enabled: trimmedArgs === 'off' ? false : true };
+      break;
+    case 'effort': {
+      const level = mapReasoningLevel(trimmedArgs || 'medium');
+      rpcPayload = { type: 'set_thinking_level', level };
+      handle.lastThinkingLevel = level;
+      break;
+    }
+    case 'commands':
+      rpcPayload = { type: 'get_available_commands' };
+      break;
+    default:
+      throw new Error(`Perintah CLI /${cmd} belum didukung melalui RPC bridge.`);
+  }
+
+  const resp = await handle.writeCommand(rpcPayload, timeoutMs);
+  const data = resp?.data || null;
+
+  let message = `Perintah /${cmd} berhasil dijalankan.`;
+  if (cmd === 'stats' || cmd === 'usage' || cmd === 'session') {
+    const tokens = data?.tokens || {};
+    const totalTokens = Number(tokens.total || ((tokens.input || 0) + (tokens.output || 0)));
+    const cost = typeof data?.cost === 'number' ? `$${data.cost.toFixed(4)}` : '$0.0000';
+    message = `Sesi: ${data?.userMessages ?? 0} pesan · ${totalTokens.toLocaleString()} token · ${cost}`;
+  } else if (cmd === 'rename') {
+    message = `Sesi diubah namanya menjadi "${trimmedArgs}"`;
+  } else if (cmd === 'effort') {
+    message = `Tingkat penalaran diubah ke ${mapReasoningLevel(trimmedArgs || 'medium')}`;
+  } else if (cmd === 'fast') {
+    message = `Mode Fast: ${trimmedArgs === 'off' ? 'NONAKTIF' : 'AKTIF'}`;
+  } else if (cmd === 'slow') {
+    message = `Mode Slow: ${trimmedArgs === 'off' ? 'NONAKTIF' : 'AKTIF'}`;
+  } else if (cmd === 'export' && data?.path) {
+    message = `Percakapan diekspor ke: ${data.path}`;
+  } else if (cmd === 'compact') {
+    message = 'Konteks percakapan berhasil dikompres.';
+  } else if (cmd === 'fork') {
+    message = 'Sesi berhasil digandakan (fork).';
+  }
+
+  return { success: true, command: cmd, data, message };
+}
+
+export async function probeCliEngineRpc(workspaceRoot = process.cwd()) {
+  const key = `__probe__::${workspaceRoot}`;
+  const handle = new RpcSessionHandle(key, workspaceRoot);
+  try {
+    handle.ensureStarted();
+    const state = await handle.writeCommand({ type: 'get_state' }, 10000);
+    return { ok: true, state: state.data || null };
+  } finally {
+    handle.dispose();
+  }
+}
