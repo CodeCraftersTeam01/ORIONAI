@@ -1,10 +1,9 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { ChevronDown, ChevronRight, Check, SlidersHorizontal } from 'lucide-react';
 import {
-  REASONING_TIERS,
   getModelById,
   getReasoningTierById,
-  isReasoningSupported,
+  getModelReasoningProfile,
 } from '../utils/modelConfig';
 
 export default function ModelSelector({
@@ -60,7 +59,7 @@ export default function ModelSelector({
         if (seenModelKeys.has(dedupKey)) return;
         seenModelKeys.add(dedupKey);
 
-        const supportsReasoning = isReasoningSupported(modId, modName, m.supportsReasoning);
+        const reasoningProfile = getModelReasoningProfile(modId, modName, m);
 
         currentGroup.items.push({
           id: `${prov.id}::${modId}`,
@@ -70,7 +69,9 @@ export default function ModelSelector({
           providerName: groupKey,
           providerId: prov.id,
           modelId: modId,
-          supportsReasoning,
+          supportsReasoning: reasoningProfile.supported,
+          reasoningTiers: reasoningProfile.tiers,
+          maxReasoningTier: reasoningProfile.maxTier,
           hasModel: true,
         });
       });
@@ -146,8 +147,27 @@ export default function ModelSelector({
     return allModels[0];
   }, [allModels, selectedModel]);
 
-  const currentTier = getReasoningTierById(reasoningTier);
-  const canUseReasoning = Boolean(currentModel && currentModel.supportsReasoning);
+  const availableTiers = useMemo(() => {
+    if (!currentModel || !currentModel.supportsReasoning) return [];
+    if (Array.isArray(currentModel.reasoningTiers) && currentModel.reasoningTiers.length > 0) {
+      return currentModel.reasoningTiers;
+    }
+    return getModelReasoningProfile(currentModel.modelId || currentModel.id, currentModel.name).tiers;
+  }, [currentModel]);
+
+  const canUseReasoning = Boolean(currentModel && currentModel.supportsReasoning && availableTiers.length > 0);
+  const currentTier = getReasoningTierById(reasoningTier, availableTiers);
+
+  // Auto-clamp reasoning tier if switching to a model that does not support the previously selected tier (e.g. Ultra -> High)
+  useEffect(() => {
+    if (canUseReasoning && availableTiers.length > 0 && typeof onSelectReasoningTier === 'function') {
+      const isSupported = availableTiers.some((t) => t.id === reasoningTier);
+      if (!isSupported) {
+        const clamped = availableTiers[availableTiers.length - 1]?.id || 'medium';
+        onSelectReasoningTier(clamped);
+      }
+    }
+  }, [canUseReasoning, availableTiers, reasoningTier, onSelectReasoningTier]);
 
   // Auto-sync selected model if previous model is no longer enabled
   useEffect(() => {
@@ -210,6 +230,12 @@ export default function ModelSelector({
     }, 220);
   };
 
+  const compactModelName = useMemo(() => {
+    const raw = currentModel?.displayName || currentModel?.name || '';
+    const slashIdx = raw.indexOf('/');
+    return slashIdx > 0 && slashIdx < raw.length - 1 ? raw.slice(slashIdx + 1) : raw;
+  }, [currentModel]);
+
   return (
     <div ref={containerRef} className="gemini-model-selector-wrapper">
       {/* Pill Button inside Input Bar */}
@@ -224,14 +250,14 @@ export default function ModelSelector({
           }
         }}
         disabled={disabled}
-        title="Pilih Model dan Tingkat Penalaran"
+        title={currentModel ? `${currentModel.displayName || currentModel.name}${currentModel.supportsReasoning ? ` (${currentTier.name})` : ''}` : 'Pilih Model dan Tingkat Penalaran'}
         aria-label="Pilih model AI"
         aria-expanded={isOpen}
       >
         <span className="gemini-pill-text">
           {currentModel ? (
             <>
-              {currentModel.displayName || currentModel.name}
+              <span className="gemini-pill-name">{compactModelName}</span>
               {currentModel.isCombo && (
                 <span className="gemini-pill-tier-tag"> • {currentModel.strategyLabel}</span>
               )}
@@ -303,7 +329,9 @@ export default function ModelSelector({
                                 </span>
                               )}
                               {item.supportsReasoning && (
-                                <span className="gemini-thinking-badge">Thinking</span>
+                                <span className="gemini-thinking-badge">
+                                  {item.maxReasoningTier === 'ultra' ? 'Thinking · Ultra' : 'Thinking'}
+                                </span>
                               )}
                             </span>
                             <span className="gemini-item-subtitle">{item.subtitle}</span>
@@ -366,7 +394,7 @@ export default function ModelSelector({
               >
                 <div className="gemini-flyout-pointer" />
                 <div className="gemini-flyout-content">
-                  {REASONING_TIERS.map((tier) => {
+                  {availableTiers.map((tier) => {
                     const isTierSelected = tier.id === currentTier.id;
                     return (
                       <button

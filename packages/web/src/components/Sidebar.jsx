@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Plus,
   MessageSquare,
@@ -19,8 +19,46 @@ import {
   Workflow,
   Clock,
   Radio,
+  PanelLeft,
+  Folder,
+  FolderOpen,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import OrionLogo from './OrionLogo';
+
+function isDefaultScratchPath(projectPath) {
+  if (!projectPath || typeof projectPath !== 'string') return true;
+  const trimmed = projectPath.trim();
+  if (!trimmed) return true;
+  return /[\\/]\.orion(?:[\\/]workspace|-workspace)\/?$/i.test(trimmed);
+}
+
+function getBasename(p) {
+  const cleaned = String(p || '').replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned || 'Project';
+}
+
+function getSessionTimestampMs(s) {
+  const raw = s?.updatedAt || s?.createdAt;
+  if (!raw) return 0;
+  if (typeof raw === 'number') return raw;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function formatCompactAge(rawTs) {
+  if (!rawTs) return '';
+  const ms = typeof rawTs === 'number' ? rawTs : new Date(rawTs).getTime();
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d`;
+  return `${Math.floor(diffSec / 604800)}w`;
+}
 
 export default function Sidebar({
   currentView = 'dashboard',
@@ -37,9 +75,108 @@ export default function Sidebar({
   onToggleSound,
   isOpen,
   onCloseMobile,
+  isCollapsed = false,
+  onToggleCollapse,
   authUser,
   onLogout,
 }) {
+  const { projectGroups, generalSessions } = useMemo(() => {
+    const groupsMap = new Map();
+    const general = [];
+
+    (sessions || []).forEach((s) => {
+      if (!s) return;
+      if (!isDefaultScratchPath(s.projectPath)) {
+        const key = s.projectPath.replace(/[\\/]+$/, '');
+        if (!groupsMap.has(key)) {
+          groupsMap.set(key, {
+            key,
+            name: s.projectName || getBasename(key),
+            latestMs: 0,
+            sessions: [],
+          });
+        }
+        const g = groupsMap.get(key);
+        g.sessions.push(s);
+        const ms = getSessionTimestampMs(s);
+        if (ms > g.latestMs) g.latestMs = ms;
+      } else {
+        general.push(s);
+      }
+    });
+
+    const sortedGroups = Array.from(groupsMap.values())
+      .map((g) => ({
+        ...g,
+        sessions: [...g.sessions].sort((a, b) => getSessionTimestampMs(b) - getSessionTimestampMs(a)),
+      }))
+      .sort((a, b) => b.latestMs - a.latestMs);
+
+    const sortedGeneral = [...general].sort((a, b) => getSessionTimestampMs(b) - getSessionTimestampMs(a));
+    return { projectGroups: sortedGroups, generalSessions: sortedGeneral };
+  }, [sessions]);
+
+  const [expandedProjects, setExpandedProjects] = useState({});
+  const [isConversationsExpanded, setIsConversationsExpanded] = useState(true);
+
+  useEffect(() => {
+    if (projectGroups.length === 0) return;
+    setExpandedProjects((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      // Auto-expand the project containing the active session (or the most recent project on initial load)
+      const activeGroup = projectGroups.find((g) => g.sessions.some((s) => s.id === activeSessionId));
+      if (activeGroup && next[activeGroup.key] === undefined) {
+        next[activeGroup.key] = true;
+        changed = true;
+      } else if (Object.keys(next).length === 0 && projectGroups[0]) {
+        next[projectGroups[0].key] = true;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [projectGroups, activeSessionId]);
+
+  const toggleProjectFolder = (key) => {
+    setExpandedProjects((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  };
+
+  const renderSessionRow = (session, nested = false) => {
+    const age = formatCompactAge(session.updatedAt || session.createdAt);
+    return (
+      <div
+        key={session.id}
+        className={`ag-session-row ${nested ? 'is-nested' : ''} ${session.id === activeSessionId ? 'active' : ''}`}
+        onClick={() => {
+          onSelectSession(session.id);
+          if (window.innerWidth < 821) onCloseMobile();
+        }}
+      >
+        {!nested && <MessageSquare size={12} className="ag-session-icon" />}
+        <span className="ag-session-title" title={session.title}>
+          {session.title || 'Percakapan Tanpa Judul'}
+        </span>
+        {age && <span className="ag-session-age">{age}</span>}
+        {sessions.length > 1 && (
+          <button
+            type="button"
+            className="session-delete-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteSession(session.id);
+            }}
+            title="Hapus obrolan"
+            aria-label="Hapus obrolan"
+          >
+            <Trash2 size={11} />
+          </button>
+        )}
+      </div>
+    );
+  };
   return (
     <>
       {/* Mobile Backdrop */}
@@ -51,7 +188,7 @@ export default function Sidebar({
         />
       )}
 
-      <aside className={`chat-sidebar ${isOpen ? 'open' : ''}`}>
+      <aside className={`chat-sidebar ${isOpen ? 'open' : ''} ${isCollapsed ? 'is-collapsed' : ''}`}>
         {/* Brand Header */}
         <div className="sidebar-brand">
           <div
@@ -67,6 +204,17 @@ export default function Sidebar({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+            <button
+              type="button"
+              className={`sidebar-collapse-btn ${isCollapsed ? 'is-flipped' : ''}`}
+              onClick={() => onToggleCollapse?.()}
+              aria-expanded={!isCollapsed}
+              title={isCollapsed ? 'Buka sidebar' : 'Tutup sidebar'}
+              aria-label={isCollapsed ? 'Buka sidebar' : 'Tutup sidebar'}
+            >
+              <PanelLeft size={15} />
+            </button>
+
             <button
               type="button"
               className="mobile-close-btn"
@@ -245,44 +393,79 @@ export default function Sidebar({
               </button>
             </div>
 
-            {/* Sessions List */}
+            {/* Antigravity-Style Projects & Conversations List */}
             <div className="sidebar-history-section">
-              <div className="section-label">
-                <span>Riwayat</span>
-              </div>
-              <div className="sessions-scroll-list">
-                {sessions.length === 0 ? (
-                  <div className="no-sessions-hint">Belum ada obrolan</div>
-                ) : (
-                  sessions.map((session) => (
-                    <div
-                      key={session.id}
-                      className={`session-item ${session.id === activeSessionId ? 'active' : ''}`}
-                      onClick={() => {
-                        onSelectSession(session.id);
-                        if (window.innerWidth < 768) onCloseMobile();
-                      }}
-                    >
-                      <MessageSquare size={13} className="session-icon" />
-                      <span className="session-title" title={session.title}>
-                        {session.title || 'Percakapan Tanpa Judul'}
-                      </span>
-                      {sessions.length > 1 && (
-                        <button
-                          type="button"
-                          className="session-delete-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteSession(session.id);
-                          }}
-                          title="Hapus obrolan"
-                          aria-label="Hapus obrolan"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      )}
-                    </div>
-                  ))
+              {projectGroups.length > 0 && (
+                <div className="ag-sidebar-group">
+                  <div className="ag-sidebar-section-head">
+                    <span>Projects</span>
+                  </div>
+                  <div className="ag-project-list">
+                    {projectGroups.map((group) => {
+                      const isOpenGroup = Boolean(expandedProjects[group.key]);
+                      return (
+                        <div key={group.key} className="ag-project-group">
+                          <button
+                            type="button"
+                            className={`ag-project-row ${isOpenGroup ? 'is-expanded' : ''}`}
+                            onClick={() => toggleProjectFolder(group.key)}
+                            title={group.key}
+                          >
+                            {isOpenGroup ? (
+                              <FolderOpen size={13} className="ag-project-icon" />
+                            ) : (
+                              <Folder size={13} className="ag-project-icon" />
+                            )}
+                            <span className="ag-project-name">{group.name}</span>
+                            <span className="ag-project-chevron">
+                              {isOpenGroup ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            </span>
+                          </button>
+
+                          {isOpenGroup && (
+                            <div className="ag-project-sessions">
+                              {group.sessions.map((s) => renderSessionRow(s, true))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="ag-sidebar-group">
+                <div className="ag-sidebar-section-head">
+                  <button
+                    type="button"
+                    className="ag-section-toggle-btn"
+                    onClick={() => setIsConversationsExpanded((prev) => !prev)}
+                  >
+                    <span>Conversations</span>
+                    {isConversationsExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-section-add-btn"
+                    onClick={() => {
+                      onNewSession();
+                      if (window.innerWidth < 821) onCloseMobile();
+                    }}
+                    title="Percakapan Baru"
+                    aria-label="Percakapan Baru"
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+
+                {isConversationsExpanded && (
+                  <div className="sessions-scroll-list">
+                    {generalSessions.length === 0 ? (
+                      <div className="no-sessions-hint">Belum ada obrolan</div>
+                    ) : (
+                      generalSessions.map((session) => renderSessionRow(session, false))
+                    )}
+                  </div>
                 )}
               </div>
             </div>

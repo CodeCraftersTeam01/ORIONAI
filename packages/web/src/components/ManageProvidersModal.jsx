@@ -101,6 +101,10 @@ export default function ManageProvidersModal({
   const [importNotice, setImportNotice] = useState(null);
   const [testingModelMap, setTestingModelMap] = useState({}); // { [modelId]: boolean }
 
+  // Dynamic CLI catalog & search
+  const [cliCatalog, setCliCatalog] = useState([]);
+  const [catalogSearch, setCatalogSearch] = useState('');
+
   // Backdrop safe mouse click detection
   const backdropMouseDownRef = useRef(false);
 
@@ -134,7 +138,7 @@ export default function ManageProvidersModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isPage, onClose, view]);
 
-  // Reset view to catalog whenever modal re-opens
+  // Reset view & load dynamic CLI provider catalog whenever modal opens
   useEffect(() => {
     if (isOpen || isPage) {
       setView('catalog');
@@ -142,14 +146,52 @@ export default function ManageProvidersModal({
       setAddTestResult(null);
       setConnectionTestResult(null);
       setImportNotice(null);
+      setCatalogSearch('');
+
+      const token = localStorage.getItem('orion_auth_token');
+      fetch('/api/chat/cli-providers-catalog', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((resData) => {
+          if (resData?.success && Array.isArray(resData.templates)) {
+            setCliCatalog(resData.templates);
+          }
+        })
+        .catch(() => {});
     }
-  }, [isOpen]);
+  }, [isOpen, isPage]);
 
   if (!isOpen) return null;
 
+  const combinedTemplates = (() => {
+    const merged = [...PROVIDER_TEMPLATES];
+    const seen = new Set(merged.map((t) => t.id));
+    for (const cliTmpl of cliCatalog) {
+      if (!cliTmpl?.id) continue;
+      if (cliTmpl.id === 'orion' || cliTmpl.id === 'custom-openai' || cliTmpl.id === 'custom-anthropic') continue;
+      if (seen.has(cliTmpl.id)) continue;
+      seen.add(cliTmpl.id);
+      merged.push(cliTmpl);
+    }
+    return merged;
+  })();
+
+  const filteredTemplates = catalogSearch.trim()
+    ? combinedTemplates.filter((t) => {
+        const q = catalogSearch.trim().toLowerCase();
+        return (
+          (t.name || '').toLowerCase().includes(q) ||
+          (t.id || '').toLowerCase().includes(q) ||
+          (t.category || '').toLowerCase().includes(q) ||
+          (t.defaultBaseUrl || '').toLowerCase().includes(q)
+        );
+      })
+    : combinedTemplates;
+
   // Active Provider being managed in 'manage' view
   const currentProvider = customProviders.find((p) => p.id === managingProviderId) || null;
-  const currentTemplate = getTemplateById(selectedTemplateId);
+  const currentTemplate = combinedTemplates.find((t) => t.id === selectedTemplateId) || getTemplateById(selectedTemplateId);
 
   // --- Handlers: Flow Transitions ---
   const handleOpenAdd = (template) => {
@@ -228,6 +270,7 @@ export default function ManageProvidersModal({
       name: addName.trim(),
       displayName: addName.trim(),
       templateId: selectedTemplateId,
+      apiType: currentTemplate.apiType || 'openai-completions',
       baseUrl: addBaseUrl.trim(),
       apiKeys: initialKeys,
       apiKey: addApiKey.trim(),
@@ -673,7 +716,9 @@ export default function ManageProvidersModal({
                           <div className="provider-saved-main">
                             <div className="provider-saved-title-row">
                               <span className="provider-saved-name">{prov.name}</span>
-                              <span className="provider-saved-cat">OpenAI Compatible</span>
+                              <span className="provider-saved-cat">
+                                {prov.apiType === 'anthropic-messages' ? 'Anthropic Compatible' : 'OpenAI Compatible'}
+                              </span>
                               {enabledModels > 0 && (
                                 <span className="provider-saved-active-tag">
                                   {enabledModels} model aktif
@@ -716,11 +761,19 @@ export default function ManageProvidersModal({
 
               {/* Section 2: List of Provider Template Cards Downward */}
               <div className="provider-catalog-section">
-                <div className="provider-section-label">
-                  <span>{customProviders.length > 0 ? 'Tambah Provider Baru' : 'Pilih Provider AI'}</span>
+                <div className="provider-section-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+                  <span>{customProviders.length > 0 ? 'Tambah Provider Baru' : 'Pilih Provider AI'} ({filteredTemplates.length})</span>
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                    placeholder="Cari provider CLI..."
+                    className="provider-form-input"
+                    style={{ maxWidth: '210px', padding: '0.32rem 0.65rem', fontSize: '0.78rem' }}
+                  />
                 </div>
                 <div className="provider-cards-stack">
-                  {PROVIDER_TEMPLATES.map((tmpl) => (
+                  {filteredTemplates.map((tmpl) => (
                     <button
                       key={tmpl.id}
                       type="button"

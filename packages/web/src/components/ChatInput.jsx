@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react';
 import {
   ArrowUp,
+  ArrowRight,
   Paperclip,
   X,
   FileText,
@@ -16,14 +17,130 @@ import {
   Terminal,
   Wrench,
   Trash2,
+  Pencil,
+  ChevronDown,
+  ChevronUp,
   Plus,
   HelpCircle,
 } from 'lucide-react';
 import { processFile, formatFileSize } from '../utils/fileHelpers';
 import ModelSelector from './ModelSelector';
 import ProjectSelector from './ProjectSelector';
+import AgentPromptDock from './AgentPromptDock';
 
 const SYSTEM_SLASH_COMMANDS = [
+  {
+    command: '/btw',
+    label: 'btw',
+    argsHint: '<pertanyaan>',
+    description: 'Tanya pertanyaan sampingan di panel kanan tanpa mengganggu agen utama',
+    category: 'System',
+  },
+  {
+    command: '/compact',
+    label: 'compact',
+    argsHint: '[instruksi]',
+    description: 'Kompres konteks percakapan untuk menghemat token',
+    category: 'System',
+  },
+  {
+    command: '/effort',
+    label: 'effort',
+    argsHint: '[off | auto | min | low | medium | high | xhigh | max]',
+    description: 'Ubah tingkat penalaran agen secara langsung',
+    category: 'System',
+  },
+  {
+    command: '/stats',
+    label: 'stats',
+    argsHint: '',
+    description: 'Lihat statistik pesan, token, dan biaya sesi saat ini',
+    category: 'System',
+  },
+  {
+    command: '/rename',
+    label: 'rename',
+    argsHint: '<nama baru>',
+    description: 'Ubah nama sesi percakapan saat ini',
+    category: 'System',
+  },
+  {
+    command: '/fork',
+    label: 'fork',
+    argsHint: '',
+    description: 'Gandakan (cabang) sesi percakapan saat ini',
+    category: 'System',
+  },
+  {
+    command: '/handoff',
+    label: 'handoff',
+    argsHint: '[instruksi]',
+    description: 'Ringkas konteks untuk diteruskan ke sesi baru',
+    category: 'System',
+  },
+  {
+    command: '/export',
+    label: 'export',
+    argsHint: '',
+    description: 'Ekspor percakapan saat ini ke berkas HTML',
+    category: 'System',
+  },
+  {
+    command: '/fast',
+    label: 'fast',
+    argsHint: '[on | off]',
+    description: 'Aktifkan atau nonaktifkan mode respons cepat',
+    category: 'System',
+  },
+  {
+    command: '/slow',
+    label: 'slow',
+    argsHint: '[on | off]',
+    description: 'Aktifkan atau nonaktifkan mode hati-hati',
+    category: 'System',
+  },
+  {
+    command: '/model',
+    label: 'model',
+    argsHint: '',
+    description: 'Buka halaman pemilihan model & provider',
+    category: 'System',
+  },
+  {
+    command: '/skills',
+    label: 'skills',
+    argsHint: '',
+    description: 'Buka halaman Skills terpasang',
+    category: 'System',
+  },
+  {
+    command: '/mcp',
+    label: 'mcp',
+    argsHint: '',
+    description: 'Buka konfigurasi MCP Server',
+    category: 'System',
+  },
+  {
+    command: '/jobs',
+    label: 'jobs',
+    argsHint: '',
+    description: 'Lihat daftar tugas latar belakang',
+    category: 'System',
+  },
+  {
+    command: '/schedule',
+    label: 'schedule',
+    argsHint: '',
+    description: 'Buka penjadwalan otomatis (Cron Jobs)',
+    category: 'System',
+  },
+  {
+    command: '/settings',
+    label: 'settings',
+    argsHint: '',
+    description: 'Buka pengaturan aplikasi & tampilan',
+    category: 'System',
+  },
   {
     command: '/agent',
     label: 'agent',
@@ -54,6 +171,15 @@ const SYSTEM_SLASH_COMMANDS = [
   },
 ];
 
+const SYSTEM_COMMAND_NAMES = new Set([
+  ...SYSTEM_SLASH_COMMANDS.map((c) => c.label.toLowerCase()),
+  'usage',
+  'session',
+  'models',
+  'cron',
+  'commands',
+]);
+
 export default function ChatInput({
   input,
   setInput,
@@ -80,12 +206,22 @@ export default function ChatInput({
   projectName = null,
   onOpenProjectModal,
   onClearProject,
+  pendingPrompt = null,
+  onApprovePrompt,
+  onRejectPrompt,
+  onChoosePromptOption,
+  queuedMessages = [],
+  onSendQueuedNow,
+  onEditQueued,
+  onRemoveQueued,
 }) {
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
   const slashMenuRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessingFiles, setIsProcessingFiles] = useState(false);
+  const [isMultiline, setIsMultiline] = useState(false);
+  const [isQueueExpanded, setIsQueueExpanded] = useState(true);
 
   // Slash commands state
   const [slashCommands, setSlashCommands] = useState(SYSTEM_SLASH_COMMANDS);
@@ -134,13 +270,22 @@ export default function ChatInput({
     };
   }, []);
 
-  // Auto resize textarea
+  // Auto resize textarea & toggle clean multi-line composer mode
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, [input, activeSkill]);
+    const nextHeight = input ? Math.min(el.scrollHeight, 180) : 0;
+    if (nextHeight > 0) {
+      el.style.height = `${nextHeight}px`;
+    }
+    setIsMultiline((prev) => {
+      if (attachments.length > 0 || input.includes('\n')) return true;
+      if (!input) return false;
+      if (prev) return input.length > 44 || el.scrollHeight > 44;
+      return input.length > 62 || el.scrollHeight > 44;
+    });
+  }, [input, activeSkill, attachments.length, isMultiline]);
 
   // Reset dismissed state when input changes or starts fresh with /
   useEffect(() => {
@@ -255,6 +400,11 @@ export default function ChatInput({
               setIsSlashDismissed(true);
               return;
             } else {
+              if (selected.command.toLowerCase() === input.trim().toLowerCase()) {
+                setIsSlashDismissed(true);
+                onSend();
+                return;
+              }
               setInput(`${selected.command} `);
               return;
             }
@@ -269,7 +419,7 @@ export default function ChatInput({
       // If user typed a single slash skill command without clicking menu and hits Enter
       if (parts.length === 1 && trimmed.startsWith('/') && trimmed.length > 1) {
         const cmdName = trimmed.replace(/^\//, '').toLowerCase();
-        if (!['clear', 'new', 'agent', 'help'].includes(cmdName)) {
+        if (!SYSTEM_COMMAND_NAMES.has(cmdName)) {
           e.preventDefault();
           if (typeof setActiveSkill === 'function') {
             setActiveSkill({
@@ -285,7 +435,7 @@ export default function ChatInput({
       }
 
       e.preventDefault();
-      if (!isGenerating && (input.trim() || attachments.length > 0 || activeSkill) && !isProcessingFiles) {
+      if ((input.trim() || attachments.length > 0 || activeSkill) && !isProcessingFiles) {
         setIsSlashDismissed(true);
         onSend();
       }
@@ -396,10 +546,98 @@ export default function ChatInput({
     );
   };
 
-  const canSend = (input.trim().length > 0 || attachments.length > 0 || !!activeSkill) && !isGenerating && !isProcessingFiles;
+  const hasDraft = input.trim().length > 0 || attachments.length > 0 || !!activeSkill;
+  const canSend = hasDraft && !isGenerating && !isProcessingFiles;
+  const canQueue = hasDraft && isGenerating && !isProcessingFiles;
 
   return (
     <div className={`chat-input-wrapper ${isCentered ? 'is-centered' : 'is-docked'} ${isHiddenDashboard ? 'is-hidden-dashboard' : ''}`}>
+      {/* Antigravity-style Docked Question / Approval Panel right above the input bar */}
+      {pendingPrompt && (
+        <AgentPromptDock
+          prompt={pendingPrompt}
+          onApprove={onApprovePrompt}
+          onReject={onRejectPrompt}
+          onChooseOption={onChoosePromptOption}
+        />
+      )}
+
+      {/* Antigravity-style Queued Messages Tray */}
+      {queuedMessages.length > 0 && (
+        <div className="ag-queue-tray">
+          <button
+            type="button"
+            className="ag-queue-header"
+            onClick={() => setIsQueueExpanded((prev) => !prev)}
+            aria-expanded={isQueueExpanded}
+          >
+            <div className="ag-queue-header-left">
+              <span className="ag-queue-title">Queued Messages</span>
+              <span className="ag-queue-count">{queuedMessages.length}</span>
+              <span className="ag-queue-sub">Sends after agent finishes working</span>
+            </div>
+            <span className="ag-queue-chevron">
+              {isQueueExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </span>
+          </button>
+
+          {isQueueExpanded && (
+            <div className="ag-queue-list">
+              {queuedMessages.map((item) => {
+                const label =
+                  item.text ||
+                  (item.skill ? `/${item.skill.name || item.skill.label}` : 'Lampiran berkas');
+                return (
+                  <div key={item.id} className="ag-queue-item">
+                    <div className="ag-queue-text-wrap">
+                      <span className="ag-queue-text" title={label}>{label}</span>
+                      {item.attachments?.length > 0 && (
+                        <span className="ag-queue-att-badge">
+                          <Paperclip size={11} />
+                          {item.attachments.length}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ag-queue-actions">
+                      <button
+                        type="button"
+                        className="ag-queue-btn"
+                        onClick={() => onSendQueuedNow?.(item.id)}
+                        title="Kirim sekarang (hentikan respons saat ini)"
+                        aria-label="Kirim pesan ini sekarang"
+                      >
+                        <ArrowRight size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-queue-btn"
+                        onClick={() => {
+                          onEditQueued?.(item.id);
+                          setTimeout(() => textareaRef.current?.focus(), 10);
+                        }}
+                        title="Edit pesan di input"
+                        aria-label="Edit pesan antrean"
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-queue-btn is-danger"
+                        onClick={() => onRemoveQueued?.(item.id)}
+                        title="Hapus dari antrean"
+                        aria-label="Hapus pesan antrean"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Top Bar: Project Selector */}
       <div className={`chat-input-top-bar ${showSlashMenu ? 'is-dimmed' : ''}`}>
         <ProjectSelector
@@ -412,12 +650,40 @@ export default function ChatInput({
       </div>
 
       <div
-        className={`chat-input-box ${isDragging ? 'is-drag-over' : ''} ${showSlashMenu ? 'has-slash-menu' : ''}`}
+        className={`chat-input-box ${isDragging ? 'is-drag-over' : ''} ${showSlashMenu ? 'has-slash-menu' : ''} ${reasoningTier === 'max' ? 'is-max-cosmic' : ''} ${isMultiline ? 'is-multiline' : ''}`}
         onClick={() => textareaRef.current?.focus()}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
+        {reasoningTier === 'max' && (
+          <>
+            <div className="cosmic-ignite-wave" aria-hidden="true" />
+            <div className="cosmic-ignite-sweep" aria-hidden="true" />
+            <div className="cosmic-pixel-flame" aria-hidden="true">
+              <span className="cosmic-px-col" />
+              <span className="cosmic-px-col" />
+              <span className="cosmic-px-col" />
+              <span className="cosmic-px-col" />
+              <span className="cosmic-px-col" />
+              <span className="cosmic-px-col" />
+            </div>
+            <div className="cosmic-pixel-sparks" aria-hidden="true">
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+              <span className="cosmic-px-spark" />
+            </div>
+          </>
+        )}
         {/* Attachment Previews Area */}
         {attachments.length > 0 && (
           <div className="input-attachments-container">
@@ -517,7 +783,7 @@ export default function ChatInput({
               e.stopPropagation();
               fileInputRef.current?.click();
             }}
-            disabled={isGenerating || attachments.length >= 10}
+            disabled={attachments.length >= 10}
             title="Lampirkan gambar atau berkas (Maks 10 berkas)"
             aria-label="Lampirkan berkas atau gambar"
           >
@@ -571,7 +837,9 @@ export default function ChatInput({
               ref={textareaRef}
               className="chat-textarea"
               placeholder={
-                activeSkill
+                isGenerating
+                  ? 'Ketik pesan berikutnya untuk antrean...'
+                  : activeSkill
                   ? `Ketik instruksi untuk keahlian ${activeSkill.name || activeSkill.label}...`
                   : attachments.length > 0
                   ? 'Tambahkan instruksi untuk lampiran ini...'
@@ -587,7 +855,6 @@ export default function ChatInput({
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               rows={1}
-              disabled={isGenerating}
             />
           </div>
 
@@ -606,20 +873,36 @@ export default function ChatInput({
             />
           )}
 
-          {/* Send or Stop Button */}
+          {/* Send, Queue, or Stop Button */}
           {isGenerating ? (
-            <button
-              type="button"
-              className="btn-send-message btn-stop-active active"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (typeof onStop === 'function') onStop();
-              }}
-              title="Hentikan respon (Esc)"
-              aria-label="Hentikan respon AI"
-            >
-              <Square size={12} fill="currentColor" stroke="none" />
-            </button>
+            <div className="chat-action-btn-group">
+              {canQueue && (
+                <button
+                  type="button"
+                  className="btn-queue-message"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSend();
+                  }}
+                  title="Simpan ke antrean (Enter)"
+                  aria-label="Simpan pesan ke antrean"
+                >
+                  <ArrowUp size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-send-message btn-stop-active active"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (typeof onStop === 'function') onStop();
+                }}
+                title="Hentikan respon (Esc)"
+                aria-label="Hentikan respon AI"
+              >
+                <Square size={12} fill="currentColor" stroke="none" />
+              </button>
+            </div>
           ) : canSend ? (
             <button
               type="button"
