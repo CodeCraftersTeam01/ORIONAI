@@ -1,10 +1,22 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { ChevronDown, ChevronRight, Check, SlidersHorizontal } from 'lucide-react';
+import { ChevronDown, Check, SlidersHorizontal } from 'lucide-react';
 import {
   getModelById,
   getReasoningTierById,
   getModelReasoningProfile,
 } from '../utils/modelConfig';
+
+const EFFORT_SPEED_MAP = {
+  off: '0s',
+  auto: '3.4s',
+  minimal: '2.8s',
+  min: '2.8s',
+  low: '2.2s',
+  medium: '1.6s',
+  high: '1.1s',
+  xhigh: '0.72s',
+  max: '0.42s',
+};
 
 export default function ModelSelector({
   selectedModel = null,
@@ -17,9 +29,7 @@ export default function ModelSelector({
   disabled = false,
 }) {
   const [isOpen, setIsOpen] = useState(false);
-  const [isReasoningFlyoutOpen, setIsReasoningFlyoutOpen] = useState(false);
   const containerRef = useRef(null);
-  const flyoutTimeoutRef = useRef(null);
 
   // 1. Extract ONLY scanned & checked (enabled) models across all providers + configured Combos
   const providerGroups = useMemo(() => {
@@ -187,7 +197,6 @@ export default function ModelSelector({
     function handleClickOutside(event) {
       if (containerRef.current && !containerRef.current.contains(event.target)) {
         setIsOpen(false);
-        setIsReasoningFlyoutOpen(false);
       }
     }
     document.addEventListener('mousedown', handleClickOutside);
@@ -204,31 +213,18 @@ export default function ModelSelector({
     }
     const targetModel = allModels.find((m) => m.id === modelId) || getModelById(modelId, customProviders);
     if (!targetModel || !targetModel.supportsReasoning) {
-      setIsReasoningFlyoutOpen(false);
       setIsOpen(false);
     }
   };
 
-  const handleReasoningSelect = (tierId) => {
-    if (typeof onSelectReasoningTier === 'function') {
-      onSelectReasoningTier(tierId);
-    }
-    setIsReasoningFlyoutOpen(false);
-    setIsOpen(false);
-  };
+  const activeTierIndex = useMemo(() => {
+    if (!availableTiers.length) return 0;
+    const idx = availableTiers.findIndex((t) => t.id === currentTier.id);
+    return idx >= 0 ? idx : 0;
+  }, [availableTiers, currentTier.id]);
 
-  const handleFlyoutMouseEnter = () => {
-    if (!canUseReasoning) return;
-    if (flyoutTimeoutRef.current) clearTimeout(flyoutTimeoutRef.current);
-    setIsReasoningFlyoutOpen(true);
-  };
-
-  const handleFlyoutMouseLeave = () => {
-    if (flyoutTimeoutRef.current) clearTimeout(flyoutTimeoutRef.current);
-    flyoutTimeoutRef.current = setTimeout(() => {
-      setIsReasoningFlyoutOpen(false);
-    }, 220);
-  };
+  const effortRatio = availableTiers.length > 1 ? activeTierIndex / (availableTiers.length - 1) : 1;
+  const effortSpeed = EFFORT_SPEED_MAP[currentTier.id] || '1.6s';
 
   const compactModelName = useMemo(() => {
     const raw = currentModel?.displayName || currentModel?.name || '';
@@ -246,7 +242,6 @@ export default function ModelSelector({
           e.stopPropagation();
           if (!disabled) {
             setIsOpen((prev) => !prev);
-            setIsReasoningFlyoutOpen(false);
           }
         }}
         disabled={disabled}
@@ -347,75 +342,55 @@ export default function ModelSelector({
 
           <div className="gemini-menu-divider" />
 
-          {/* Reasoning Level Trigger Row */}
-          <div
-            className={`gemini-reasoning-row-wrapper ${!canUseReasoning ? 'disabled' : ''}`}
-            onMouseEnter={handleFlyoutMouseEnter}
-            onMouseLeave={handleFlyoutMouseLeave}
-          >
-            <button
-              type="button"
-              className={`gemini-menu-item gemini-reasoning-trigger ${isReasoningFlyoutOpen ? 'active' : ''}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (canUseReasoning) {
-                  setIsReasoningFlyoutOpen((prev) => !prev);
-                }
-              }}
-              disabled={!canUseReasoning}
-              title={
-                canUseReasoning
-                  ? `Ubah tingkat penalaran (${currentModel?.displayName || currentModel?.name})`
-                  : 'Model ini tidak mendukung fitur penalaran'
-              }
-            >
-              <div className="gemini-item-check-col" />
-              <div className="gemini-item-text-col">
-                <span className="gemini-item-title">Tingkat penalaran</span>
-                {!canUseReasoning ? (
-                  <span className="gemini-item-subtitle disabled-text">
-                    Tidak didukung
-                  </span>
-                ) : (
-                  <span className="gemini-item-subtitle active-tier-text">
-                    {currentTier.name}
-                  </span>
-                )}
-              </div>
-              <ChevronRight size={13} className="gemini-reasoning-arrow" />
-            </button>
-
-            {/* Submenu Popover Flyout */}
-            {canUseReasoning && isReasoningFlyoutOpen && (
-              <div
-                className="gemini-reasoning-flyout"
-                onMouseEnter={handleFlyoutMouseEnter}
-                onMouseLeave={handleFlyoutMouseLeave}
+          {/* Inline Cosmic Reasoning Effort Slider */}
+          <div className={`cosmic-effort-card ${!canUseReasoning ? 'is-disabled' : ''}`}>
+            <div className="cosmic-effort-header">
+              <span className="cosmic-effort-label">Reasoning effort</span>
+              <span
+                className="cosmic-effort-value"
+                data-tier={canUseReasoning ? currentTier.id : 'off'}
               >
-                <div className="gemini-flyout-pointer" />
-                <div className="gemini-flyout-content">
-                  {availableTiers.map((tier) => {
-                    const isTierSelected = tier.id === currentTier.id;
-                    return (
-                      <button
-                        key={tier.id}
-                        type="button"
-                        className={`gemini-flyout-item ${isTierSelected ? 'selected' : ''}`}
-                        onClick={() => handleReasoningSelect(tier.id)}
-                      >
-                        <div className="gemini-flyout-check-col">
-                          {isTierSelected ? <Check size={14} className="gemini-check-icon" /> : null}
-                        </div>
-                        <div className="gemini-flyout-text-col">
-                          <span className="gemini-flyout-title">{tier.name}</span>
-                          <span className="gemini-flyout-desc">{tier.desc}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
+                {canUseReasoning ? currentTier.name : 'Off'}
+              </span>
+            </div>
+
+            {canUseReasoning && (
+              <div className="cosmic-effort-track">
+                <div
+                  className={`cosmic-effort-fill ${currentTier.id === 'off' ? 'is-off' : ''}`}
+                  style={{
+                    '--effort-ratio': effortRatio,
+                    '--effort-speed': effortSpeed,
+                  }}
+                >
+                  <div className="cosmic-effort-pixel-grid" aria-hidden="true" />
+                  <div className="cosmic-effort-pixels" aria-hidden="true" />
+                  <div className="cosmic-effort-pixels-fast" aria-hidden="true" />
+                  <span className="cosmic-effort-thumb" aria-hidden="true" />
                 </div>
+                <input
+                  type="range"
+                  className="cosmic-effort-range"
+                  min={0}
+                  max={Math.max(availableTiers.length - 1, 0)}
+                  step={1}
+                  value={activeTierIndex}
+                  onChange={(e) => {
+                    const idx = Number(e.target.value);
+                    const nextTier = availableTiers[idx];
+                    if (nextTier && typeof onSelectReasoningTier === 'function') {
+                      onSelectReasoningTier(nextTier.id);
+                    }
+                  }}
+                  aria-label="Reasoning effort"
+                  aria-valuetext={currentTier.name}
+                />
               </div>
             )}
+
+            <div className="cosmic-effort-desc">
+              {canUseReasoning ? currentTier.desc : 'Model ini tidak mendukung fitur penalaran'}
+            </div>
           </div>
 
           <div className="gemini-menu-divider" />
@@ -427,7 +402,6 @@ export default function ModelSelector({
             onClick={(e) => {
               e.stopPropagation();
               setIsOpen(false);
-              setIsReasoningFlyoutOpen(false);
               if (typeof onOpenManageProviders === 'function') {
                 onOpenManageProviders();
               }

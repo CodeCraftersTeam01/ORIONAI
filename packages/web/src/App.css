@@ -17507,3 +17507,194 @@ svg[aria-roledescription="error"] {
     z-index: 60;
   }
 }
+
+/* ==========================================================================
+   COSMIC REASONING EFFORT SLIDER (Inline Aurora Pixel Flow R -> L)
+   ========================================================================== */
+.cosmic-effort-card {
+  margin: 0.25rem 0.2rem;
+  padding: 0.55rem 0.65rem 0.6rem;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 18, 28, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+[data-theme='light'] .cosmic-effort-card {
+  background: rgba(241, 245, 249, 0.9);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.cosmic-effort-card.is-disabled {
+  opacity: 0.6;
+}
+
+.cosmic-effort-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.cosmic-effort-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.cosmic-effort-value {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #38bdf8;
+  transition: color 0.18s ease;
+}
+
+.cosmic-effort-value[data-tier='off'] { color: var(--text-muted); }
+.cosmic-effort-value[data-tier='auto'] { color: #94a3b8; }
+.cosmic-effort-value[data-tier='minimal'],
+.cosmic-effort-value[data-tier='min'] { color: #7dd3fc; }
+.cosmic-effort-value[data-tier='low'] { color: #60a5fa; }
+.cosmic-effort-value[data-tier='medium'] { color: #38bdf8; }
+.cosmic-effort-value[data-tier='high'] { color: #2dd4bf; }
+.cosmic-effort-value[data-tier='xhigh'] { color: #5eead4; }
+.cosmic-effort-value[data-tier='max'] { color: #e0f2fe; text-shadow: 0 0 10px rgba(45, 212, 191, 0.65); }
+
+[data-theme='light'] .cosmic-effort-value[data-tier='max'] {
+  color: #0284c7;
+  text-shadow: none;
+}
+
+.cosmic-effort-track {
+  position: relative;
+  width: 100%;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(2, 6, 23, 0.75);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+[data-theme='light'] .cosmic-effort-track {
+  background: rgba(15, 23, 42, 0.14);
+  border-color: rgba(2, 132, 199, 0.25);
+}
+
+.cosmic-effort-fill {
+  position: relative;
+  height: 100%;
+  width: calc(22px + var(--effort-ratio, 0) * (100% - 22px));
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(
+    90deg,
+    #172554 0%,
+    #1e40af 30%,
+    #0e7490 62%,
+    #0ea5e9 84%,
+    #2dd4bf 100%
+  );
+  box-shadow: 0 0 14px rgba(45, 212, 191, 0.28);
+  transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cosmic-effort-fill.is-off {
+  background: rgba(100, 116, 139, 0.35);
+  box-shadow: none;
+}
+
+.cosmic-effort-pixel-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(224, 242, 254, 0.12) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(224, 242, 254, 0.12) 1px, transparent 1px);
+  background-size: 5px 5px;
+  image-rendering: pixelated;
+}
+
+.cosmic-effort-pixels,
+.cosmic-effort-pixels-fast {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+  will-change: transform;
+}
+
+.cosmic-effort-pixels {
+  width: 576px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='22' shape-rendering='crispEdges'%3E%3Crect x='4' y='4' width='4' height='4' fill='%23e0f2fe'/%3E%3Crect x='14' y='13' width='4' height='4' fill='%232dd4bf'/%3E%3Crect x='22' y='6' width='3' height='3' fill='%23bae6fd'/%3E%3Crect x='31' y='14' width='4' height='4' fill='%2338bdf8'/%3E%3Crect x='40' y='3' width='3' height='3' fill='%235eead4'/%3E%3Crect x='43' y='10' width='4' height='4' fill='%23ffffff'/%3E%3C/svg%3E");
+  background-size: 48px 22px;
+  background-repeat: repeat-x;
+  animation: cosmicEffortFlowRTL var(--effort-speed, 1.6s) steps(16, end) infinite;
+}
+
+.cosmic-effort-pixels-fast {
+  width: 512px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='22' shape-rendering='crispEdges'%3E%3Crect x='3' y='10' width='3' height='3' fill='%23ffffff'/%3E%3Crect x='12' y='4' width='4' height='4' fill='%232dd4bf'/%3E%3Crect x='20' y='15' width='3' height='3' fill='%23bae6fd'/%3E%3Crect x='27' y='7' width='3' height='3' fill='%2338bdf8'/%3E%3C/svg%3E");
+  background-size: 32px 22px;
+  background-repeat: repeat-x;
+  animation: cosmicEffortFlowFastRTL calc(var(--effort-speed, 1.6s) * 0.62) steps(14, end) infinite;
+}
+
+.cosmic-effort-fill.is-off .cosmic-effort-pixel-grid,
+.cosmic-effort-fill.is-off .cosmic-effort-pixels,
+.cosmic-effort-fill.is-off .cosmic-effort-pixels-fast {
+  opacity: 0;
+  animation: none;
+}
+
+@keyframes cosmicEffortFlowRTL {
+  0%   { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-288px, 0, 0); }
+}
+
+@keyframes cosmicEffortFlowFastRTL {
+  0%   { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-256px, 0, 0); }
+}
+
+.cosmic-effort-thumb {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(224, 242, 254, 0.9), 0 1px 3px rgba(0, 0, 0, 0.35);
+  z-index: 4;
+  pointer-events: none;
+}
+
+.cosmic-effort-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 5;
+}
+
+.cosmic-effort-desc {
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cosmic-effort-pixels,
+  .cosmic-effort-pixels-fast {
+    animation: none !important;
+  }
+}
