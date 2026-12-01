@@ -1,0 +1,11 @@
+auth "orion" {
+	name "Orion (Recommended)"
+	connected-name "Orion"
+	login "api-key" {
+		auth-url "https://api.orion.ai.id"
+		instructions "Enter your Orion API key (https://api.orion.ai.id/v1)"
+		prompt "Paste your Orion API key" placeholder="sk-..."
+		normalize "strip-bearer"
+		validate "models-endpoint" label="Orion" url="https://api.orion.ai.id/v1/models" optional=#true
+	}
+}

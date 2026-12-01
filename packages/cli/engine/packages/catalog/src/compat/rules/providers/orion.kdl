@@ -1,0 +1,8 @@
+// Catalog entry for "orion".
+
+provider "orion" {
+	default-model "orion"
+	env "ORION_API_KEY"
+	dynamic-models-authoritative #true
+	discovery label="Orion"
+}

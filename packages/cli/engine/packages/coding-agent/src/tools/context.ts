@@ -1,0 +1,66 @@
+import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { CustomToolContext } from "../extensibility/custom-tools/types";
+import type { ExtensionUIContext } from "../extensibility/extensions/types";
+import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
+import type { CalledToolShaper } from "../spotlight";
+
+declare module "@oh-my-pi/pi-agent-core" {
+	interface AgentToolContext extends CustomToolContext {
+		ui?: ExtensionUIContext;
+		hasUI?: boolean;
+		toolNames?: string[];
+		toolCall?: ToolCallContext;
+		/** Called right before a tool asks the user for approval. */
+		onApprovalPrompt?(): void;
+		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
+		acpApprovedArgs?: unknown;
+		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
+		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
+		/** Set only after an interactive prompt approves provider computer safety checks. */
+		providerSafetyApproved?: boolean;
+		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
+		rawImages?: boolean;
+		/** Eval's tool bridge: a program consumes the result, so no artifact spill or display notices; `:raw` reads whole. */
+		programmatic?: boolean;
+		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
+		parentToolCallId?: string;
+		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
+		spotlightShape?: CalledToolShaper;
+	}
+}
+
+/** What every tool context of a session starts from: the custom-tool context and the session-wide hooks. */
+export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape">;
+
+export class ToolContextStore {
+	#uiContext: ExtensionUIContext | undefined;
+	#hasUI = false;
+	#toolNames: string[] = [];
+
+	constructor(
+		private readonly getBaseContext: () => ToolBaseContext,
+		/** Runs each dialog a tool opens (`ask`, eval prelude approvals, computer control) as a wait for the user. */
+		private readonly trackUserWait?: UserWaitTracker,
+	) {}
+
+	getContext(toolCall?: ToolCallContext): AgentToolContext {
+		return {
+			...this.getBaseContext(),
+			ui: this.#uiContext,
+			hasUI: this.#hasUI,
+			toolNames: this.#toolNames,
+			toolCall,
+			// Direct (non-loop) executors such as the Cursor bridge install their own sink.
+			addAdditionalContext: toolCall?.addAdditionalContext,
+		};
+	}
+
+	setUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void {
+		this.#uiContext = this.trackUserWait ? trackUserWaits(uiContext, this.trackUserWait) : uiContext;
+		this.#hasUI = hasUI;
+	}
+
+	setToolNames(names: string[]): void {
+		this.#toolNames = names;
+	}
+}
