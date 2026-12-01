@@ -2358,7 +2358,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       if (document.visibilityState === 'visible') {
         fetchServerSessions(false);
       }
-    }, 2000);
+    }, 10000);
 
     return () => {
       window.removeEventListener('focus', onFocus);

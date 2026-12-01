@@ -108,9 +108,10 @@ function resolveModelSelection(rawModel, customProvider) {
     if (provPart.startsWith('cli-')) {
       return { provider: provPart.slice(4), modelId };
     }
+    const cliProv = customProvider?.cliProviderId || (customProvider?.templateId === 'orion' ? 'orion' : null);
     const matchedMod = customProvider?.models?.find((m) => m && m.id === modelId);
-    if (customProvider?.cliProviderId && (matchedMod?.fromCli || customProvider?.apiKey === '__cli_managed__')) {
-      return { provider: customProvider.cliProviderId, modelId };
+    if (cliProv && (matchedMod?.fromCli || customProvider?.apiKey === '__cli_managed__' || modelId.startsWith(`${cliProv}/`) || !matchedMod)) {
+      return { provider: cliProv, modelId };
     }
     const provider = customProvider
       ? slugifyProvider(customProvider.name, customProvider.id || provPart)
@@ -119,9 +120,15 @@ function resolveModelSelection(rawModel, customProvider) {
   }
 
   if (customProvider) {
+    const modelId = stripModelEffortSuffix(modelStr) || 'orion';
+    const cliProv = customProvider?.cliProviderId || (customProvider?.templateId === 'orion' ? 'orion' : null);
+    const matchedMod = customProvider?.models?.find((m) => m && m.id === modelId);
+    if (cliProv && (matchedMod?.fromCli || customProvider?.apiKey === '__cli_managed__' || modelId.startsWith(`${cliProv}/`) || !matchedMod)) {
+      return { provider: cliProv, modelId };
+    }
     return {
       provider: slugifyProvider(customProvider.name, customProvider.id || 'orion-ai'),
-      modelId: stripModelEffortSuffix(modelStr) || 'orion',
+      modelId,
     };
   }
 
@@ -873,7 +880,23 @@ class RpcSessionHandle {
           await this.writeCommand({ type: 'set_model', provider, modelId }, 10000);
           this.lastModelKey = targetModelKey;
         } catch (err) {
-          logger.debug?.(`set_model (${targetModelKey}) fallback note: ${err.message}`);
+          const altProvider =
+            provider !== 'orion' &&
+            (customProvider?.cliProviderId === 'orion' || customProvider?.templateId === 'orion' || modelId.startsWith('orion/'))
+              ? 'orion'
+              : provider === 'orion'
+              ? 'orion-ai'
+              : null;
+          if (altProvider) {
+            try {
+              await this.writeCommand({ type: 'set_model', provider: altProvider, modelId }, 10000);
+              this.lastModelKey = `${altProvider}/${modelId}`;
+            } catch (altErr) {
+              logger.debug?.(`set_model (${targetModelKey} / ${altProvider}/${modelId}) fallback note: ${altErr.message}`);
+            }
+          } else {
+            logger.debug?.(`set_model (${targetModelKey}) fallback note: ${err.message}`);
+          }
         }
       }
 
