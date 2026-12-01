@@ -542,7 +542,7 @@ function loadSyncedConfig() {
         id: 'orion',
         name: 'Orion AI (Official)',
         category: 'Rekomendasi',
-        baseUrl: process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1',
+        baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
         apiKey: apiKey,
         requiresApiKey: true,
         hideBaseUrl: true,
@@ -706,7 +706,7 @@ export function getAvailableModels(syncedConfig) {
         provider: {
           id: 'orion',
           name: 'Orion AI (Official)',
-          baseUrl: process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1',
+          baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
         },
       });
     }

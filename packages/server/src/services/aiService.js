@@ -16,7 +16,7 @@ dotenv.config();
 dotenv.config({ path: rootEnvPath });
 dotenv.config({ path: serverEnvPath });
 
-const BASE_URL = process.env.AI_BASE_URL || 'https://pi.leopard-gila.ts.net/v1';
+const BASE_URL = process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1';
 const API_KEY = process.env.AI_API_KEY;
 const MODEL_NAME = process.env.AI_MODEL || 'orion';
 const AGNES_MODEL = process.env.AGNES_MODEL || 'agnes-2.5-flash';

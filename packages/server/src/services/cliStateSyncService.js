@@ -25,7 +25,7 @@ const FRIENDLY_PROVIDER_NAMES = {
 };
 
 const DEFAULT_BASE_URLS = {
-  orion: process.env.AI_BASE_URL || 'https://ubuntu.leopard-gila.ts.net/v1',
+  orion: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
   deepseek: 'https://api.deepseek.com/v1',
   openrouter: 'https://openrouter.ai/api/v1',
   openai: 'https://api.openai.com/v1',

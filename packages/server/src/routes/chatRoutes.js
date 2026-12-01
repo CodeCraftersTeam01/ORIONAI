@@ -331,16 +331,26 @@ router.get('/providers-config', (req, res) => {
       const data = JSON.parse(raw);
       if (Array.isArray(data.providers) && data.providers.length > 0) {
         let activeKeyFound = savedApiKey;
+        const officialOrionBaseUrl = (process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1').trim();
         const syncedProviders = data.providers.map((p) => {
-          if (p.id === 'orion' || p.templateId === 'orion') {
+          if (p.id === 'orion' || p.templateId === 'orion' || p.cliProviderId === 'orion') {
+            const normalizedUrl =
+              !p.baseUrl || /pi\.leopard-gila\.ts\.net|ubuntu\.leopard-gila\.ts\.net/i.test(p.baseUrl)
+                ? officialOrionBaseUrl
+                : p.baseUrl;
             const hasActiveKey = p.apiKeys?.find((k) => k.active && k.key?.trim())?.key || p.apiKey?.trim();
             if (hasActiveKey) {
               activeKeyFound = hasActiveKey;
+              if (normalizedUrl !== p.baseUrl) {
+                return { ...p, baseUrl: normalizedUrl };
+              }
             } else if (savedApiKey) {
               const keys = Array.isArray(p.apiKeys) && p.apiKeys.length > 0
                 ? p.apiKeys.map((k, idx) => (idx === 0 ? { ...k, key: savedApiKey, active: true } : k))
                 : [{ id: 'key-default', name: 'Primary Key', key: savedApiKey, active: true }];
-              return { ...p, apiKey: savedApiKey, apiKeys: keys };
+              return { ...p, baseUrl: normalizedUrl, apiKey: savedApiKey, apiKeys: keys };
+            } else if (normalizedUrl !== p.baseUrl) {
+              return { ...p, baseUrl: normalizedUrl };
             }
           }
           return p;
@@ -497,7 +507,7 @@ router.get('/providers-config', (req, res) => {
       templateId: 'orion',
       name: 'Orion AI (Official)',
       category: 'Rekomendasi',
-      baseUrl: process.env.AI_BASE_URL || 'https://ubuntu.leopard-gila.ts.net/v1',
+      baseUrl: process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1',
       apiKey: savedApiKey,
       requiresApiKey: cliProvidersFallback.some((c) => c.cliProviderId === 'orion') ? false : true,
       hideBaseUrl: true,
@@ -622,7 +632,7 @@ router.get('/cli-providers-catalog', (req, res) => {
           id: ap.id,
           name: ap.name || ap.id,
           category: ap.id === 'orion' ? 'Rekomendasi' : isCustom ? 'Kustom' : (login.kind === 'oauth-code' || login.kind === 'device-code' ? 'OAuth / CLI' : 'Cloud'),
-          defaultBaseUrl: baseFromValidate || (ap.id === 'orion' ? (process.env.AI_BASE_URL || 'https://ubuntu.leopard-gila.ts.net/v1') : ''),
+          defaultBaseUrl: baseFromValidate || (ap.id === 'orion' ? (process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1') : ''),
           defaultModel: meta.defaultModel || '',
           apiType: isAnthropic ? 'anthropic-messages' : 'openai-completions',
           requiresApiKey: login.kind === 'api-key',

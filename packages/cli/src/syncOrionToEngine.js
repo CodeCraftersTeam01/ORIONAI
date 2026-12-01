@@ -197,12 +197,16 @@ export function syncOrionProvidersToCli() {
     }
 
     if (normalizedModels.length > 0) {
+      let resolvedBaseUrl = prov.baseUrl.trim().replace(/\/+$/, '');
+      if (isOrionOfficial && /pi\.leopard-gila\.ts\.net|ubuntu\.leopard-gila\.ts\.net/i.test(resolvedBaseUrl)) {
+        resolvedBaseUrl = (process.env.AI_BASE_URL || 'https://api.orion.ai.id/v1').trim().replace(/\/+$/, '');
+      }
       mappedProviders.push({
         origId: prov.id,
         cliProviderId: prov.cliProviderId || null,
         slug,
         apiType: prov.apiType === 'anthropic-messages' ? 'anthropic-messages' : 'openai-completions',
-        baseUrl: prov.baseUrl.trim().replace(/\/+$/, ''),
+        baseUrl: resolvedBaseUrl,
         apiKey,
         models: normalizedModels,
       });

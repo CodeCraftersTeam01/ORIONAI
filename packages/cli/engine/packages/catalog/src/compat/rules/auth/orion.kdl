@@ -2,10 +2,10 @@ auth "orion" {
 	name "Orion AI (Official)"
 	connected-name "Orion AI (Official)"
 	login "api-key" {
-		auth-url "https://ubuntu.leopard-gila.ts.net"
-		instructions "Enter your Orion AI (Official) API key (https://ubuntu.leopard-gila.ts.net/v1)"
+		auth-url "https://api.orion.ai.id"
+		instructions "Enter your Orion AI (Official) API key (https://api.orion.ai.id/v1)"
 		prompt "Paste your Orion API key" placeholder="sk-..."
 		normalize "strip-bearer"
-		validate "models-endpoint" label="Orion AI (Official)" url="https://ubuntu.leopard-gila.ts.net/v1/models" optional=#true
+		validate "models-endpoint" label="Orion AI (Official)" url="https://api.orion.ai.id/v1/models" optional=#true
 	}
 }

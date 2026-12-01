@@ -1493,7 +1493,7 @@ export function orionModelManagerOptions(config?: ProviderConfig): ModelManagerO
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "orion",
-		defaultBaseUrl: process.env.AI_BASE_URL || "https://ubuntu.leopard-gila.ts.net/v1",
+		defaultBaseUrl: process.env.AI_BASE_URL || "https://api.orion.ai.id/v1",
 		config,
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
