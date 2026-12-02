@@ -288,11 +288,48 @@ function parseCliSessionFile(filePath, mtimeMs) {
           if (matchTc) {
             const lowerTool = String(matchTc.tool || '').toLowerCase();
             matchTc.status = isErr ? 'error' : 'completed';
+            const details = msg.details && typeof msg.details === 'object' ? msg.details : null;
+            let swarm = null;
+            if (details && (Array.isArray(details.results) || Array.isArray(details.progress))) {
+              const items = Array.isArray(details.results) && details.results.length > 0 ? details.results : (details.progress || []);
+              if (items.length > 0) {
+                const workers = items.map((r, idx) => ({
+                  index: typeof r.index === 'number' ? r.index : idx,
+                  id: r.id || r.name || `worker-${idx + 1}`,
+                  agent: r.agent || 'task',
+                  status: r.aborted ? 'aborted' : (r.status || (r.exitCode === 0 ? 'completed' : 'failed')),
+                  isolated: Boolean(r.worktree || r.branch || r.patchApplied || r.isolated),
+                  assignment: r.assignment || r.task || r.description || '',
+                  lastIntent: r.lastIntent || null,
+                  durationMs: typeof r.durationMs === 'number' ? r.durationMs : 0,
+                  output: typeof r.output === 'string' ? r.output.slice(0, 4000) : '',
+                  error: typeof r.error === 'string' ? r.error : '',
+                  worktree: r.branch || r.worktree || null,
+                  completionPercent: r.exitCode === 0 || r.status === 'completed' ? 100 : null,
+                }));
+                const completed = workers.filter((w) => w.status === 'completed').length;
+                const failed = workers.filter((w) => w.status === 'failed' || w.status === 'aborted').length;
+                const running = workers.filter((w) => w.status === 'running' || w.status === 'pending').length;
+                swarm = {
+                  title: String(matchTc.args?.context || matchTc.args?.task || 'Agent Swarm').split('\n')[0].trim().slice(0, 72),
+                  total: workers.length,
+                  running,
+                  completed,
+                  failed,
+                  isolatedCount: workers.filter((w) => w.isolated || w.worktree).length,
+                  workers,
+                };
+              }
+            }
             matchTc.result = isErr
-              ? { error: resultText || 'Tool execution failed.' }
+              ? { error: resultText || 'Tool execution failed.', ...(swarm ? { swarm } : {}) }
               : lowerTool === 'bash' || lowerTool === 'run_command'
-                ? { stdout: resultText }
-                : { path: matchTc.args?.path || matchTc.args?.file_path || undefined, content: resultText };
+                ? { stdout: resultText, ...(swarm ? { swarm } : {}) }
+                : {
+                    path: matchTc.args?.path || matchTc.args?.file_path || details?.path || undefined,
+                    content: resultText,
+                    ...(swarm ? { swarm } : {}),
+                  };
             if (Array.isArray(lastMsg.timeline)) {
               const tlItem = lastMsg.timeline.find((it) => it.kind === 'tool' && it.id === matchTc.id);
               if (tlItem) {

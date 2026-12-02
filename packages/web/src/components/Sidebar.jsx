@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Plus,
   MessageSquare,
@@ -24,6 +24,8 @@ import {
   FolderOpen,
   ChevronDown,
   ChevronRight,
+  MoreVertical,
+  Copy,
 } from 'lucide-react';
 import OrionLogo from './OrionLogo';
 
@@ -70,6 +72,8 @@ export default function Sidebar({
   onSelectSession,
   onNewSession,
   onDeleteSession,
+  onDeleteProject,
+  onShowToast,
   onOpenSettings,
   soundEnabled,
   onToggleSound,
@@ -118,6 +122,75 @@ export default function Sidebar({
 
   const [expandedProjects, setExpandedProjects] = useState({});
   const [isConversationsExpanded, setIsConversationsExpanded] = useState(true);
+  const [projectMenu, setProjectMenu] = useState(null); // { group, top, left }
+  const projectMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!projectMenu) return;
+    const handleOutside = (e) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target)) {
+        setProjectMenu(null);
+      }
+    };
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setProjectMenu(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [projectMenu]);
+
+  const handleOpenProjectMenu = (e, group) => {
+    e.stopPropagation();
+    if (projectMenu?.group?.key === group.key) {
+      setProjectMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuHeight = 128;
+    const top = Math.min(rect.bottom + 4, window.innerHeight - menuHeight - 12);
+    const left = Math.min(rect.left, window.innerWidth - 208);
+    setProjectMenu({ group, top, left });
+  };
+
+  const handleCopyProjectName = async (group) => {
+    setProjectMenu(null);
+    try {
+      await navigator.clipboard.writeText(group.name);
+      onShowToast?.(`Disalin: "${group.name}"`);
+    } catch {
+      onShowToast?.('Gagal menyalin nama project.');
+    }
+  };
+
+  const handleRevealProject = async (group) => {
+    setProjectMenu(null);
+    try {
+      const res = await fetch('/api/workspace/reveal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: group.key }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        onShowToast?.(err?.message || 'Folder tidak ditemukan.');
+      }
+    } catch {
+      onShowToast?.('Gagal membuka folder di Finder.');
+    }
+  };
+
+  const handleDeleteProjectGroup = (group) => {
+    setProjectMenu(null);
+    onDeleteProject?.(
+      group.key,
+      group.name,
+      group.sessions.map((s) => s.id)
+    );
+  };
 
   useEffect(() => {
     if (projectGroups.length === 0) return;
@@ -200,6 +273,7 @@ export default function Sidebar({
             <OrionLogo size="sm" showRings={false} />
             <div className="brand-text-block">
               <span className="brand-name">Orion Agent</span>
+              <span className="brand-beta-badge">BETA</span>
             </div>
           </div>
 
@@ -403,24 +477,49 @@ export default function Sidebar({
                   <div className="ag-project-list">
                     {projectGroups.map((group) => {
                       const isOpenGroup = Boolean(expandedProjects[group.key]);
+                      const isMenuOpen = projectMenu?.group?.key === group.key;
                       return (
                         <div key={group.key} className="ag-project-group">
-                          <button
-                            type="button"
-                            className={`ag-project-row ${isOpenGroup ? 'is-expanded' : ''}`}
-                            onClick={() => toggleProjectFolder(group.key)}
-                            title={group.key}
-                          >
-                            {isOpenGroup ? (
-                              <FolderOpen size={13} className="ag-project-icon" />
-                            ) : (
-                              <Folder size={13} className="ag-project-icon" />
-                            )}
-                            <span className="ag-project-name">{group.name}</span>
-                            <span className="ag-project-chevron">
-                              {isOpenGroup ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                            </span>
-                          </button>
+                          <div className={`ag-project-row-wrap ${isMenuOpen ? 'is-menu-open' : ''}`}>
+                            <button
+                              type="button"
+                              className={`ag-project-row ${isOpenGroup ? 'is-expanded' : ''}`}
+                              onClick={() => toggleProjectFolder(group.key)}
+                              title={group.key}
+                            >
+                              {isOpenGroup ? (
+                                <FolderOpen size={13} className="ag-project-icon" />
+                              ) : (
+                                <Folder size={13} className="ag-project-icon" />
+                              )}
+                              <span className="ag-project-name">{group.name}</span>
+                            </button>
+
+                            <div className="ag-project-actions">
+                              <button
+                                type="button"
+                                className={`ag-project-action-btn ${isMenuOpen ? 'is-active' : ''}`}
+                                onClick={(e) => handleOpenProjectMenu(e, group)}
+                                title="Opsi project"
+                                aria-label={`Opsi project ${group.name}`}
+                              >
+                                <MoreVertical size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ag-project-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onNewSession({ path: group.key, name: group.name });
+                                  if (window.innerWidth < 821) onCloseMobile();
+                                }}
+                                title={`Chat baru di ${group.name}`}
+                                aria-label={`Chat baru di ${group.name}`}
+                              >
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                          </div>
 
                           {isOpenGroup && (
                             <div className="ag-project-sessions">
@@ -563,6 +662,44 @@ export default function Sidebar({
           </div>
         </div>
       </aside>
+
+      {projectMenu && (
+        <div
+          ref={projectMenuRef}
+          className="ag-project-context-menu"
+          style={{ top: `${projectMenu.top}px`, left: `${projectMenu.left}px` }}
+          role="menu"
+        >
+          <button
+            type="button"
+            className="ag-project-menu-item"
+            role="menuitem"
+            onClick={() => handleCopyProjectName(projectMenu.group)}
+          >
+            <Copy size={13} />
+            <span>Copy Project Name</span>
+          </button>
+          <button
+            type="button"
+            className="ag-project-menu-item"
+            role="menuitem"
+            onClick={() => handleRevealProject(projectMenu.group)}
+          >
+            <FolderOpen size={13} />
+            <span>Reveal in Finder</span>
+          </button>
+          <div className="ag-project-menu-sep" />
+          <button
+            type="button"
+            className="ag-project-menu-item is-danger"
+            role="menuitem"
+            onClick={() => handleDeleteProjectGroup(projectMenu.group)}
+          >
+            <Trash2 size={13} />
+            <span>Delete Project</span>
+          </button>
+        </div>
+      )}
     </>
   );
 }

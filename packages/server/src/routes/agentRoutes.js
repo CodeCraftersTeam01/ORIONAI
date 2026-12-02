@@ -243,7 +243,7 @@ router.post('/run', chatRateLimiter, validateChatInput, (req, res) => {
     sessionId = 'default',
     engineMode = 'cli',
     model = 'orion',
-    reasoningTier = 'high',
+    reasoningTier = null,
     customProvider = null,
     orionApiKey = null,
     workspaceRoot,

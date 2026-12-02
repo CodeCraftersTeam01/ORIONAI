@@ -2,6 +2,7 @@ import { Router } from 'express';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { spawn } from 'child_process';
 
 const router = Router();
 
@@ -279,6 +280,44 @@ router.post('/recent', (req, res) => {
   }
   saveRecentWorkspace(wsPath, wsName);
   res.json({ success: true, recentWorkspaces: getRecentWorkspaces() });
+});
+
+// DELETE /api/workspace/recent - Remove workspace from recent list
+router.delete('/recent', (req, res) => {
+  const target = typeof req.body?.path === 'string' ? req.body.path.trim().replace(/[\\/]+$/, '') : '';
+  if (!target) {
+    return res.status(400).json({ success: false, message: 'Path wajib diisi.' });
+  }
+  try {
+    ensureConfigDir();
+    const updated = getRecentWorkspaces().filter(
+      (item) => String(item?.path || '').replace(/[\\/]+$/, '') !== target
+    );
+    fs.writeFileSync(recentWorkspacesFile, JSON.stringify(updated, null, 2), 'utf8');
+    res.json({ success: true, recentWorkspaces: updated });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/workspace/reveal - Open project folder in system Finder / Explorer
+router.post('/reveal', (req, res) => {
+  const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+  if (!rawPath) {
+    return res.status(400).json({ success: false, message: 'Path wajib diisi.' });
+  }
+  const resolved = path.resolve(rawPath);
+  if (!fs.existsSync(resolved)) {
+    return res.status(404).json({ success: false, message: 'Folder tidak ditemukan di disk.' });
+  }
+  try {
+    const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+    const child = spawn(cmd, [resolved], { detached: true, stdio: 'ignore' });
+    child.unref();
+    res.json({ success: true, path: resolved });
+  } catch (err) {
+    res.status(500).json({ success: false, message: `Gagal membuka folder: ${err.message}` });
+  }
 });
 
 export default router;

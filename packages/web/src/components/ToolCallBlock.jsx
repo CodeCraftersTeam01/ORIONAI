@@ -345,6 +345,15 @@ function ToolCallBlock({
   };
 
   const hasDiffStats = diffData && (diffData.added > 0 || diffData.removed > 0);
+  const isSwarmBlock = toolName === 'task' || toolName === 'swarm' || toolName === 'workpool';
+
+  if (isSwarmBlock) {
+    return (
+      <div className={`ag-tool-item status-${status} is-swarm-only`}>
+        <AgentSwarmPanel swarm={result?.swarm} args={args} status={status} />
+      </div>
+    );
+  }
 
   return (
     <div className={`ag-tool-item status-${status} ${isExpanded ? 'is-expanded' : ''}`}>
@@ -427,10 +436,6 @@ function ToolCallBlock({
             </div>
           ))}
         </div>
-      )}
-
-      {(toolName === 'task' || toolName === 'swarm' || toolName === 'workpool' || result?.swarm) && (
-        <AgentSwarmPanel swarm={result?.swarm} args={args} status={status} />
       )}
 
       {/* Expanded Details Drawer (Antigravity Diff / Compact Code / Output) */}

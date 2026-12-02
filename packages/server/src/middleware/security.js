@@ -149,13 +149,17 @@ export const validateChatInput = (req, res, next) => {
 
   // 4. Validate 'customProvider' if provided
   if (req.body.customProvider && typeof req.body.customProvider === 'object') {
-    const { baseUrl, modelId, apiKey, name } = req.body.customProvider;
-    if (typeof baseUrl === 'string' && baseUrl.trim().length > 0) {
+    const { baseUrl, modelId, apiKey, name, id, cliProviderId, templateId, fromCliAuth } = req.body.customProvider;
+    if ((typeof baseUrl === 'string' && baseUrl.trim().length > 0) || cliProviderId || fromCliAuth) {
       req.body.customProvider = {
-        baseUrl: baseUrl.trim(),
+        baseUrl: typeof baseUrl === 'string' ? baseUrl.trim() : '',
         modelId: typeof modelId === 'string' && modelId.trim() ? modelId.trim() : 'default',
         apiKey: typeof apiKey === 'string' ? apiKey.trim() : '',
         name: typeof name === 'string' ? name.trim().slice(0, 100) : 'Custom Provider',
+        ...(typeof id === 'string' && id.trim() ? { id: id.trim().slice(0, 100) } : {}),
+        ...(typeof cliProviderId === 'string' && cliProviderId.trim() ? { cliProviderId: cliProviderId.trim().slice(0, 100) } : {}),
+        ...(typeof templateId === 'string' && templateId.trim() ? { templateId: templateId.trim().slice(0, 100) } : {}),
+        ...(fromCliAuth ? { fromCliAuth: true } : {}),
       };
       if (typeof req.body.model === 'string') {
         req.body.model = req.body.model.slice(0, 100);
@@ -167,7 +171,7 @@ export const validateChatInput = (req, res, next) => {
 
   // 5. Validate 'model' & 'reasoningTier' selection
   const ALLOWED_MODELS = ['orion', 'agnes', 'nemotron-3', 'orion-low', 'orion-mid', 'orion-high'];
-  if (typeof req.body.model === 'string' && (ALLOWED_MODELS.includes(req.body.model) || req.body.customProvider)) {
+  if (typeof req.body.model === 'string' && (ALLOWED_MODELS.includes(req.body.model) || req.body.customProvider || req.body.model.includes('::') || req.body.model.includes('/'))) {
     // Normalise backwards compatibility
     if (req.body.model === 'orion-low') {
       req.body.model = 'orion';
@@ -183,11 +187,16 @@ export const validateChatInput = (req, res, next) => {
     req.body.model = 'orion';
   }
 
-  const ALLOWED_REASONING = ['low', 'medium', 'high'];
-  if (typeof req.body.reasoningTier === 'string' && ALLOWED_REASONING.includes(req.body.reasoningTier)) {
-    req.body.reasoningTier = req.body.reasoningTier;
+  const ALLOWED_REASONING = ['off', 'auto', 'minimal', 'min', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  if (typeof req.body.reasoningTier === 'string') {
+    const normalizedTier = req.body.reasoningTier.toLowerCase().trim();
+    if (ALLOWED_REASONING.includes(normalizedTier)) {
+      req.body.reasoningTier = normalizedTier === 'min' ? 'minimal' : normalizedTier === 'ultra' ? 'xhigh' : normalizedTier;
+    } else {
+      req.body.reasoningTier = null;
+    }
   } else {
-    req.body.reasoningTier = 'medium';
+    req.body.reasoningTier = null;
   }
 
   req.body.message = trimmedMessage;

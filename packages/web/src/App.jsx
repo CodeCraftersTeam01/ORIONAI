@@ -465,6 +465,11 @@ export default function App() {
   });
 
   const [activeSessionId, setActiveSessionId] = useState(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const urlSession = sp.get('session');
+      if (urlSession && urlSession.trim()) return urlSession.trim();
+    } catch {}
     return sessions[0]?.id || 'session-default';
   });
 
@@ -2303,7 +2308,19 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           return merged;
         });
 
-        if (serverActiveId && serverActiveId !== activeSessionId) {
+        const urlSessionParam = (() => {
+          try {
+            return new URLSearchParams(window.location.search).get('session')?.trim() || null;
+          } catch {
+            return null;
+          }
+        })();
+        if (urlSessionParam && serverSessions.some((s) => s.id === urlSessionParam)) {
+          if (activeSessionId !== urlSessionParam) {
+            setActiveSessionId(urlSessionParam);
+          }
+          setCurrentView('chat');
+        } else if (serverActiveId && serverActiveId !== activeSessionId) {
           setActiveSessionId(serverActiveId);
         }
       }
@@ -2433,13 +2450,18 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     setTimeout(() => setToast(null), 2500);
   };
 
-  const handleNewSession = async () => {
+  const handleNewSession = async (projectOverride = null) => {
     soundEffects.newChat?.();
+    const projectPath = projectOverride?.path || null;
+    const projectName = projectOverride?.name || null;
     try {
       const res = await fetch('/api/chat/sessions/new', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: 'Percakapan Baru' }),
+        body: JSON.stringify({
+          title: 'Percakapan Baru',
+          ...(projectPath ? { projectPath, projectName } : {}),
+        }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -2459,8 +2481,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       title: 'Percakapan Baru',
       createdAt: new Date().toISOString(),
       messages: [],
-      projectPath: null,
-      projectName: null,
+      projectPath,
+      projectName,
     };
     setSessions((prev) => [newSession, ...prev]);
     setActiveSessionId(newSession.id);
@@ -2491,6 +2513,49 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setActiveSessionId(remaining[0]?.id || 'session-default');
     }
+  };
+
+  const handleDeleteProject = async (projectPath, projectName, projectSessionIds = []) => {
+    const idSet = new Set(projectSessionIds);
+    const normalizedPath = String(projectPath || '').replace(/[\\/]+$/, '');
+
+    // Delete all sessions under this project on server (including CLI jsonl files)
+    await Promise.allSettled(
+      Array.from(idSet).map((sid) => fetch(`/api/chat/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' }))
+    );
+    fetch('/api/workspace/recent', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: normalizedPath }),
+    }).catch(() => {});
+
+    let nextActiveId = null;
+    setSessions((prev) => {
+      const remaining = prev.filter(
+        (s) => !idSet.has(s.id) && String(s.projectPath || '').replace(/[\\/]+$/, '') !== normalizedPath
+      );
+      if (remaining.length === 0) {
+        const fresh = {
+          id: `session-${Date.now()}`,
+          title: 'Percakapan Baru',
+          createdAt: new Date().toISOString(),
+          messages: [],
+          projectPath: null,
+          projectName: null,
+        };
+        nextActiveId = fresh.id;
+        return [fresh];
+      }
+      if (idSet.has(activeSessionId)) {
+        nextActiveId = remaining[0].id;
+      }
+      return remaining;
+    });
+
+    if (nextActiveId) {
+      setActiveSessionId(nextActiveId);
+    }
+    showToast(`Project "${projectName || normalizedPath}" dihapus dari daftar.`);
   };
 
   const handleClearAllSessions = () => {
@@ -2973,9 +3038,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
     const modelSupportsReasoning = isReasoningSupported(
       modelToUseForMessage,
-      activeCustomProvider?.modelId || activeCustomProvider?.name || ''
+      activeCustomProvider?.modelId || activeCustomProvider?.name || '',
+      activeCustomProvider
     );
-    const activeReasoningTier = modelSupportsReasoning ? reasoningTier : null;
+    const activeReasoningTier = isAgentMode
+      ? (reasoningTier || 'medium')
+      : (modelSupportsReasoning ? reasoningTier : null);
 
     const aiMessageId = `msg-ai-${Date.now()}`;
     const initialAiMessage = {
@@ -3283,15 +3351,26 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 upsertTimelineTool({ id: parsed.toolCallId, status: 'running' });
                 commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_update') {
+                const swarmData = parsed.result?.swarm;
+                const nextStatus = swarmData
+                  ? (swarmData.running > 0 ? 'running' : (swarmData.failed > 0 && swarmData.completed === 0 ? 'error' : 'completed'))
+                  : undefined;
                 toolCallsList = toolCallsList.map((tc) =>
-                  tc.id === parsed.toolCallId ? { ...tc, result: parsed.result } : tc
+                  tc.id === parsed.toolCallId
+                    ? { ...tc, result: parsed.result, ...(nextStatus ? { status: nextStatus } : {}) }
+                    : tc
                 );
-                upsertTimelineTool({ id: parsed.toolCallId, result: parsed.result });
+                upsertTimelineTool({
+                  id: parsed.toolCallId,
+                  result: parsed.result,
+                  ...(nextStatus ? { status: nextStatus } : {}),
+                });
                 hasNewChunk = true;
               } else if (parsed.type === 'tool_call_complete') {
+                const swarmStillRunning = parsed.result?.swarm?.running > 0;
                 const patch = {
                   id: parsed.toolCallId,
-                  status: parsed.isError ? 'error' : 'completed',
+                  status: parsed.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed'),
                   result: parsed.result,
                   durationMs: parsed.durationMs,
                   durationSec: parsed.durationSec,
@@ -3659,6 +3738,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
         onDeleteSession={handleDeleteSession}
+        onDeleteProject={handleDeleteProject}
+        onShowToast={showToast}
         onOpenSettings={() => setIsSettingsOpen(true)}
         soundEnabled={soundEnabled}
         onToggleSound={() => setSoundEnabled((prev) => !prev)}

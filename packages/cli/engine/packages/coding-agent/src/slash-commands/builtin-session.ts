@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
 import { reportTextView } from "../modes/controllers/command-views";
 import {
@@ -647,6 +651,82 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else if (getOAuthProviders().some(provider => provider.id === providerId)) {
 				void ctx.showOAuthSelector("logout", providerId);
 			} else ctx.showWarning(`Unknown OAuth provider: ${providerId}`);
+		}),
+	},
+	{
+		name: "gui",
+		aliases: ["web"],
+		icon: "compass",
+		description: "Open Orion Web GUI synced to this CLI session",
+		inlineHint: "[port|stop]",
+		allowArgs: true,
+		handleTui: clearThen(async (ctx, command) => {
+			const rawArg = command.args.trim();
+			const envBin = process.env.ORION_CLI_BIN;
+			const fallbackBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../../../bin/orion.js");
+			const orionBin = envBin && fs.existsSync(envBin) ? envBin : fallbackBin;
+			const parsedPort = /^\d+$/.test(rawArg) ? Number.parseInt(rawArg, 10) : Number.parseInt(process.env.PORT || "5001", 10);
+			const port = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 5001;
+
+			if (!fs.existsSync(orionBin)) {
+				ctx.showWarning(`Orion launcher not found at ${orionBin}`);
+				return;
+			}
+
+			if (rawArg.toLowerCase() === "stop") {
+				const stopProc = spawn(process.platform === "win32" ? "node.exe" : "node", [orionBin, "--stop", "--port", String(port)], {
+					stdio: "ignore",
+					cwd: process.cwd(),
+				});
+				stopProc.unref();
+				ctx.showStatus(`🛑 Stopping Orion Web GUI on port ${port}…`);
+				return;
+			}
+
+			const baseUrl = `http://localhost:${port}`;
+			const isAlive = async (): Promise<boolean> => {
+				try {
+					const res = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(800) });
+					return res.ok;
+				} catch {
+					return false;
+				}
+			};
+
+			if (!(await isAlive())) {
+				ctx.showStatus(`🌌 Starting Orion Web GUI on ${baseUrl}…`);
+				const child = spawn(process.platform === "win32" ? "node.exe" : "node", [orionBin, "--bg", "--port", String(port)], {
+					detached: true,
+					stdio: "ignore",
+					cwd: process.cwd(),
+					env: process.env,
+				});
+				child.unref();
+
+				for (let i = 0; i < 16; i += 1) {
+					await new Promise(resolve => setTimeout(resolve, 250));
+					if (await isAlive()) break;
+				}
+			}
+
+			const sessionId = ctx.session?.sessionId;
+			const targetUrl = sessionId
+				? `${baseUrl}/?view=chat&session=${encodeURIComponent(`cli-${sessionId}`)}`
+				: `${baseUrl}/?view=chat`;
+
+			const opener =
+				process.platform === "darwin"
+					? ["open", targetUrl]
+					: process.platform === "win32"
+						? ["cmd", "/c", "start", "", targetUrl]
+						: ["xdg-open", targetUrl];
+			try {
+				const openProc = spawn(opener[0], opener.slice(1), { detached: true, stdio: "ignore" });
+				openProc.unref();
+			} catch {
+				// Non-fatal if headless
+			}
+			ctx.showStatus(`🌌 Orion Web GUI ready: ${targetUrl}`);
 		}),
 	},
 	{
