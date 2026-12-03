@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import readline from 'readline';
 import { execSync, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -1510,6 +1511,165 @@ export async function warmCliEngineSession({
   return true;
 }
 
+const btwTopicHandles = new Map(); // `${sessionId}::${topicId}::${effectiveRoot}` -> RpcSessionHandle
+const btwActiveRuns = new Map();   // `${sessionId}::${topicId}::${effectiveRoot}` -> { recordId, abort }
+
+function getBtwHistoryFile(sessionId = 'default', workspaceRoot = '') {
+  const dir = path.join(os.homedir(), '.orion-cli', 'btw-agentic');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {}
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${sessionId}::${workspaceRoot}`)
+    .digest('hex')
+    .slice(0, 16);
+  return path.join(dir, `${hash}.json`);
+}
+
+function readBtwHistoryRecords(sessionId, workspaceRoot) {
+  const file = getBtwHistoryFile(sessionId, workspaceRoot);
+  try {
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBtwHistoryRecords(sessionId, workspaceRoot, records) {
+  const file = getBtwHistoryFile(sessionId, workspaceRoot);
+  try {
+    fs.writeFileSync(file, JSON.stringify(records.slice(0, 40), null, 2), { mode: 0o600 });
+  } catch {}
+}
+
+function upsertBtwTurnTimeline(turn, event) {
+  if (!turn || !event || !event.type) return;
+  if (!Array.isArray(turn.timeline)) turn.timeline = [];
+  if (!Array.isArray(turn.toolCalls)) turn.toolCalls = [];
+
+  if (event.type === 'agent_thought_start') {
+    const id = `thought-${event.step || 1}`;
+    if (!turn.timeline.some((i) => i.id === id)) {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: '',
+        isStreaming: true,
+        startedAt: event.startedAt || Date.now(),
+      });
+    }
+  } else if (event.type === 'agent_thought_chunk') {
+    const id = `thought-${event.step || 1}`;
+    const existing = turn.timeline.find((i) => i.id === id);
+    if (existing) {
+      existing.thought = `${existing.thought || ''}${event.chunk || ''}`;
+      existing.isStreaming = true;
+    } else {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: event.chunk || '',
+        isStreaming: true,
+        startedAt: Date.now(),
+      });
+    }
+  } else if (event.type === 'agent_thought_done' || event.type === 'agent_thought') {
+    const id = `thought-${event.step || 1}`;
+    const existing = turn.timeline.find((i) => i.id === id);
+    if (existing) {
+      existing.thought = event.thought || event.content || existing.thought;
+      existing.isStreaming = false;
+      existing.durationMs = event.durationMs ?? (Date.now() - (existing.startedAt || Date.now()));
+    } else if ((event.thought || event.content || '').trim()) {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: event.thought || event.content || '',
+        isStreaming: false,
+        durationMs: event.durationMs ?? 0,
+      });
+    }
+  } else if (event.type === 'tool_call_start') {
+    const tc = {
+      id: event.toolCallId,
+      tool: event.tool,
+      args: event.args,
+      status: event.needsApproval ? 'waiting_approval' : 'running',
+      reason: event.reason,
+      step: event.step,
+    };
+    turn.toolCalls = [...turn.toolCalls.filter((t) => t.id !== tc.id), tc];
+    turn.timeline = [
+      ...turn.timeline.filter((i) => !(i.kind === 'tool' && i.id === tc.id)),
+      { id: tc.id, kind: 'tool', toolCall: tc },
+    ];
+  } else if (
+    event.type === 'tool_call_update' ||
+    event.type === 'tool_call_complete' ||
+    event.type === 'tool_call_waiting_choice' ||
+    event.type === 'tool_call_waiting_approval' ||
+    event.type === 'tool_call_running' ||
+    event.type === 'tool_call_rejected'
+  ) {
+    const patch = {};
+    if (event.type === 'tool_call_update') {
+      patch.result = event.result;
+      const swarm = event.result?.swarm;
+      if (swarm) {
+        patch.status = swarm.running > 0 ? 'running' : (swarm.failed > 0 && swarm.completed === 0 ? 'error' : 'completed');
+      }
+    } else if (event.type === 'tool_call_complete') {
+      const swarmStillRunning = event.result?.swarm?.running > 0;
+      patch.status = event.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed');
+      patch.result = event.result;
+      patch.durationMs = event.durationMs;
+      patch.durationSec = event.durationSec;
+      patch.summary = event.summary;
+    } else if (event.type === 'tool_call_waiting_choice') {
+      patch.status = 'waiting_choice';
+      patch.question = event.question;
+      patch.options = event.options;
+    } else if (event.type === 'tool_call_waiting_approval') {
+      patch.status = 'waiting_approval';
+      patch.reason = event.reason;
+    } else if (event.type === 'tool_call_running') {
+      patch.status = 'running';
+    } else if (event.type === 'tool_call_rejected') {
+      patch.status = 'rejected';
+    }
+
+    turn.toolCalls = turn.toolCalls.map((t) => (t.id === event.toolCallId ? { ...t, ...patch } : t));
+    turn.timeline = turn.timeline.map((i) =>
+      i.kind === 'tool' && i.id === event.toolCallId
+        ? { ...i, toolCall: { ...i.toolCall, ...patch } }
+        : i
+    );
+  } else if (event.type === 'text_delta' && event.delta) {
+    turn.answer = `${turn.answer || ''}${event.delta}`;
+  }
+}
+
+function getOrCreateBtwHandle({ sessionId = 'default', topicId, workspaceRoot, orionApiKey = null }) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const key = `btw::${sessionId}::${topicId}::${effectiveRoot}`;
+  let handle = btwTopicHandles.get(key);
+  if (handle && !handle.closed) return { handle, key, effectiveRoot };
+
+  const extraEnv = {};
+  if (orionApiKey && typeof orionApiKey === 'string' && orionApiKey.trim() && orionApiKey.trim() !== '__cli_managed__') {
+    extraEnv.ORION_API_KEY = orionApiKey.trim();
+  }
+  handle = new RpcSessionHandle(key, effectiveRoot, extraEnv, null);
+  btwTopicHandles.set(key, handle);
+  return { handle, key, effectiveRoot };
+}
+
 export async function runCliEngineBtw({
   sessionId = 'default',
   workspaceRoot,
@@ -1519,114 +1679,148 @@ export async function runCliEngineBtw({
   reasoningTier = 'medium',
   customProvider = null,
   orionApiKey = null,
+  mainContextSummary = '',
   signal,
   onEvent,
 }) {
   const trimmed = typeof question === 'string' ? question.trim() : '';
   if (!trimmed) throw new Error('Pertanyaan /btw tidak boleh kosong.');
 
-  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
-  handle.ensureStarted();
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const records = readBtwHistoryRecords(sessionId, effectiveRoot);
+  const existing = recordId ? records.find((r) => r.id === recordId) : null;
+  const topicId = existing?.id || `btw-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const now = Date.now();
 
-  if (!handle.cliSessionId || !handle.lastModelKey) {
-    try {
-      const stateResp = await handle.writeCommand({ type: 'get_state' }, 5000);
-      handle.seedStateFromResponse(stateResp?.data);
-    } catch {}
-  }
+  const newTurn = {
+    question: trimmed,
+    answer: '',
+    timeline: [],
+    toolCalls: [],
+    status: 'running',
+    createdAt: now,
+    updatedAt: now,
+  };
 
-  if (!handle.activeTurn && !handle.lastModelKey) {
-    const { provider, modelId } = resolveModelSelection(model, customProvider);
-    try {
-      await handle.writeCommand({ type: 'set_model', provider, modelId }, 8000);
-      handle.lastModelKey = `${provider}/${modelId}`;
-    } catch {}
-  }
-
-  if (handle.activeBtw) {
-    try {
-      await handle.writeCommand({ type: 'btw_cancel', ...(handle.activeBtw.recordId ? { recordId: handle.activeBtw.recordId } : {}) }, 3000);
-    } catch {}
-    handle.activeBtw = null;
-  }
-
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    let onAbort = null;
-    const cleanupAbort = () => {
-      if (signal && onAbort) {
-        signal.removeEventListener('abort', onAbort);
-      }
+  let record;
+  let isFirstTurnOfTopic = false;
+  if (existing) {
+    record = {
+      ...existing,
+      followUps: [...(existing.followUps || []), newTurn],
+      updatedAt: now,
     };
+  } else {
+    isFirstTurnOfTopic = true;
+    record = {
+      id: topicId,
+      leafId: null,
+      ...newTurn,
+      followUps: [],
+    };
+  }
 
-    const btwState = {
-      recordId: recordId || null,
-      onEvent,
-      resolve: (rec) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        resolve(rec);
+  const nextRecords = [record, ...records.filter((r) => r.id !== topicId)];
+  writeBtwHistoryRecords(sessionId, effectiveRoot, nextRecords);
+  onEvent?.({ type: 'btw_record', record });
+
+  const { handle: btwHandle, key: runKey } = getOrCreateBtwHandle({
+    sessionId,
+    topicId,
+    workspaceRoot: effectiveRoot,
+    orionApiKey,
+  });
+
+  const activeTurnRef = existing
+    ? record.followUps[record.followUps.length - 1]
+    : record;
+
+  // Build agentic prompt with optional main-session context on the first turn of this /btw thread
+  const trimmedCtx = typeof mainContextSummary === 'string' ? mainContextSummary.trim() : '';
+  const cliPrompt =
+    isFirstTurnOfTopic && trimmedCtx
+      ? `[Konteks Percakapan Sesi Utama]\n${trimmedCtx}\n\n[Tugas / Pertanyaan Sampingan (/btw)]\n${trimmed}`
+      : trimmed;
+
+  const runAbortController = new AbortController();
+  const onParentAbort = () => runAbortController.abort();
+  if (signal) {
+    if (signal.aborted) runAbortController.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  btwActiveRuns.set(runKey, { sessionId, topicId, effectiveRoot, abort: runAbortController });
+
+  try {
+    const result = await btwHandle.runTurn({
+      message: cliPrompt,
+      model,
+      reasoningTier,
+      customProvider,
+      signal: runAbortController.signal,
+      onEvent: (ev) => {
+        upsertBtwTurnTimeline(activeTurnRef, ev);
+        onEvent?.({ ...ev, recordId: topicId });
       },
-      reject: (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        reject(err);
-      },
-    };
-    handle.activeBtw = btwState;
+    });
 
-    onAbort = () => {
-      handle.writeCommand(
-        { type: 'btw_cancel', ...(btwState.recordId ? { recordId: btwState.recordId } : {}) },
-        3000,
-      ).catch(() => {});
-    };
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
+    activeTurnRef.answer = result?.finalResponse || activeTurnRef.answer || '';
+    activeTurnRef.status = 'complete';
+    activeTurnRef.updatedAt = Date.now();
+    // Mark any still-streaming thoughts as finished
+    if (Array.isArray(activeTurnRef.timeline)) {
+      activeTurnRef.timeline = activeTurnRef.timeline.map((item) =>
+        item.kind === 'thought' && item.isStreaming ? { ...item, isStreaming: false } : item
+      );
     }
 
-    const payload = { type: 'btw', question: trimmed };
-    if (recordId) payload.recordId = recordId;
-
-    handle.writeCommand(payload, 20000)
-      .then((resp) => {
-        const rec = resp?.data?.record;
-        if (rec?.id && !btwState.recordId) {
-          btwState.recordId = rec.id;
-        }
-      })
-      .catch((err) => {
-        if (handle.activeBtw === btwState) {
-          handle.activeBtw = null;
-        }
-        btwState.reject(err);
-      });
-  });
+    const latestList = readBtwHistoryRecords(sessionId, effectiveRoot);
+    writeBtwHistoryRecords(sessionId, effectiveRoot, [
+      record,
+      ...latestList.filter((r) => r.id !== topicId),
+    ]);
+    return record;
+  } catch (err) {
+    activeTurnRef.status = err?.name === 'AbortError' ? 'cancelled' : 'error';
+    if (err?.name !== 'AbortError') {
+      activeTurnRef.error = err?.message || 'Gagal menjalankan agen CLI pada /btw.';
+    }
+    activeTurnRef.updatedAt = Date.now();
+    const latestList = readBtwHistoryRecords(sessionId, effectiveRoot);
+    writeBtwHistoryRecords(sessionId, effectiveRoot, [
+      record,
+      ...latestList.filter((r) => r.id !== topicId),
+    ]);
+    throw err;
+  } finally {
+    btwActiveRuns.delete(runKey);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+  }
 }
 
 export async function cancelCliEngineBtw({ sessionId = 'default', workspaceRoot, recordId } = {}) {
   const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
-  const handle = findExistingHandle(sessionId, effectiveRoot, findCliSessionFile(sessionId));
-  if (!handle || handle.closed) return false;
-  try {
-    const resp = await handle.writeCommand({ type: 'btw_cancel', ...(recordId ? { recordId } : {}) }, 4000);
-    return Boolean(resp?.data?.cancelled);
-  } catch {
-    return false;
+  let cancelled = false;
+  for (const [runKey, entry] of btwActiveRuns.entries()) {
+    if (
+      entry.sessionId === sessionId &&
+      entry.effectiveRoot === effectiveRoot &&
+      (!recordId || entry.topicId === recordId)
+    ) {
+      entry.abort.abort();
+      btwActiveRuns.delete(runKey);
+      const handle = btwTopicHandles.get(runKey);
+      if (handle && !handle.closed) {
+        handle.writeCommand({ type: 'abort' }, 4000).catch(() => {});
+      }
+      cancelled = true;
+    }
   }
+  return cancelled;
 }
 
-export async function getCliEngineBtwHistory({ sessionId = 'default', workspaceRoot, orionApiKey = null } = {}) {
-  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
-  handle.ensureStarted();
-  const resp = await handle.writeCommand({ type: 'get_btw_history' }, 8000);
-  return Array.isArray(resp?.data?.records) ? resp.data.records : [];
+export async function getCliEngineBtwHistory({ sessionId = 'default', workspaceRoot } = {}) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  return readBtwHistoryRecords(sessionId, effectiveRoot);
 }
 
 export async function runCliEngineCommand({

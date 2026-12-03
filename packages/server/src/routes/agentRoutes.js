@@ -152,6 +152,7 @@ router.post('/btw', chatRateLimiter, (req, res) => {
     reasoningTier = 'medium',
     customProvider = null,
     orionApiKey = null,
+    mainContextSummary = '',
     workspaceRoot,
   } = req.body || {};
 
@@ -195,6 +196,7 @@ router.post('/btw', chatRateLimiter, (req, res) => {
     reasoningTier,
     customProvider,
     orionApiKey,
+    mainContextSummary,
     signal: abortController.signal,
     onEvent: (frame) => sendEvent(frame),
   })

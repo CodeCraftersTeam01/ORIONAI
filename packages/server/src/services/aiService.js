@@ -1528,7 +1528,14 @@ export async function testSpecificModel({ baseUrl, apiKey, modelId }) {
         parsedMsg = parsed.error?.message || (typeof parsed.error === 'string' ? parsed.error : null) || parsed.message || '';
       } catch {}
 
-      if (res.status === 401 || res.status === 403 || /unauthorized|api\s*key|kredensial|token/i.test(parsedMsg || errText)) {
+      const combinedErr = parsedMsg || errText;
+      if (res.status === 402 || /insufficient_quota|daily_budget_exceeded|budget\s*exceeded|quota|kuota|insufficient\s*(balance|credit|fund)|billing/i.test(combinedErr)) {
+        throw new Error(parsedMsg || `HTTP ${res.status}: Kuota atau batas anggaran AI habis.`);
+      }
+      if (res.status === 429 || /rate\s*limit|too\s*many\s*requests/i.test(combinedErr)) {
+        throw new Error(parsedMsg || 'HTTP 429: Batas permintaan tercapai (Rate Limit).');
+      }
+      if (res.status === 401 || res.status === 403 || /unauthorized|api\s*key|kredensial|token/i.test(combinedErr)) {
         throw new Error('API Key belum diisi atau tidak valid (Akses ditolak). Silakan tambahkan API Key yang benar pada menu "API Keys" di atas.');
       }
       if (res.status === 404) {

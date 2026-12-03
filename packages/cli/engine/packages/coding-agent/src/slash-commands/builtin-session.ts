@@ -710,9 +710,11 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 
 			const sessionId = ctx.session?.sessionId;
-			const targetUrl = sessionId
-				? `${baseUrl}/?view=chat&session=${encodeURIComponent(`cli-${sessionId}`)}`
-				: `${baseUrl}/?view=chat`;
+			const cwd = (ctx as { cwd?: string }).cwd || process.cwd();
+			const params = new URLSearchParams({ view: "chat" });
+			if (sessionId) params.set("session", `cli-${sessionId}`);
+			if (cwd) params.set("cwd", cwd);
+			const targetUrl = `${baseUrl}/?${params.toString()}`;
 
 			const opener =
 				process.platform === "darwin"

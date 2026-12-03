@@ -17,6 +17,7 @@
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, PICKER_HOVER, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { pickerStep } from "@oh-my-pi/pi-tui/term/widgets/picker";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -186,12 +187,25 @@ interface Pen {
 	readonly theme: Theme;
 	readonly sep: string;
 	readonly dimSep: string;
+	readonly runningGlyph?: string;
 	glyph(symbol: string): string;
 }
 
-function penOf(theme: Theme): Pen {
+function penOf(cx: PaintContext, animateRunning: boolean): Pen {
+	const theme = cx.theme;
 	const sep = theme.symbols.symbol("sep.dot");
-	return { theme, sep, dimSep: theme.fg("dim", sep), glyph: symbol => theme.symbols.symbol(symbol) };
+	const frames = theme.symbols.spinnerFrames;
+	const runningGlyph =
+		animateRunning && !cx.reduceMotion && frames.length > 0
+			? frames[spinnerIndex(cx, frames.length)]
+			: undefined;
+	return {
+		theme,
+		sep,
+		dimSep: theme.fg("dim", sep),
+		runningGlyph,
+		glyph: symbol => (symbol === "status.running" && runningGlyph ? runningGlyph : theme.symbols.symbol(symbol)),
+	};
 }
 
 function oneLine(text: string, width = LINE_WIDTH): string {
@@ -202,17 +216,20 @@ function statusGlyph(pen: Pen, status: AgentStatus): string {
 	return pen.theme.fg(STATUS_COLOR[status], pen.glyph(STATUS_SYMBOL[status]));
 }
 
-function glyphText(theme: Theme, glyph: HubGlyph | undefined): string {
+function glyphText(theme: Theme, glyph: HubGlyph | undefined, runningGlyph?: string): string {
 	if (!glyph) return "";
-	return theme.fg(glyph.color, glyph.text ?? theme.symbols.symbol(glyph.symbol!));
+	const raw =
+		glyph.text ??
+		(glyph.symbol === "status.running" && runningGlyph ? runningGlyph : theme.symbols.symbol(glyph.symbol!));
+	return theme.fg(glyph.color, raw);
 }
 
 /**
  * One recent-activity row, `21:59:20 ✓ bash Checking repo states`, cut to `width`: the hub
  * inspector's rows, and the transcript's tool calls under `display.toolActivity: concise`.
  */
-export function recentActivityRow(theme: Theme, line: HubRecentLine, width: number): string {
-	const prefix = `${theme.fg("dim", line.clock)} ${glyphText(theme, line.glyph)} ${theme.fg("muted", oneLine(line.title, width))} `;
+export function recentActivityRow(theme: Theme, line: HubRecentLine, width: number, runningGlyph?: string): string {
+	const prefix = `${theme.fg("dim", line.clock)} ${glyphText(theme, line.glyph, runningGlyph)} ${theme.fg("muted", oneLine(line.title, width))} `;
 	return `${prefix}${oneLine(line.summary, Math.max(1, width - visibleWidth(prefix)))}`;
 }
 
@@ -606,7 +623,7 @@ function detailPanel(
 	const budget = Math.max(0, rows - lines.length);
 	const recent = budget > 0 ? detail.recent.slice(-budget) : [];
 	if (recent.length === 0 && budget > 0) add(theme.fg("muted", "No response or tool activity yet"));
-	for (const event of recent) add(recentActivityRow(theme, event, width));
+	for (const event of recent) add(recentActivityRow(theme, event, width, pen.runningGlyph));
 	const max = Math.max(0, lines.length - rows);
 	const offset = Math.min(scroll, max);
 	const visible = lines.slice(offset, offset + rows);
@@ -715,7 +732,7 @@ function activityRow(pen: Pen, row: HubActivityLine, selected: boolean, width: n
 	const role = row.role ? `${theme.fg(row.role.color, row.role.text)} ` : "";
 	const agent = oneLine(row.agent, Math.max(8, Math.min(18, Math.floor(width * 0.18))));
 	const title = oneLine(row.title, width);
-	const prefix = `${cursor} ${theme.fg("dim", row.clock)} ${glyphText(theme, row.glyph)} ${role}${theme.style("strong", agent)} ${theme.fg(row.response ? "success" : "muted", title)}`;
+	const prefix = `${cursor} ${theme.fg("dim", row.clock)} ${glyphText(theme, row.glyph, pen.runningGlyph)} ${role}${theme.style("strong", agent)} ${theme.fg(row.response ? "success" : "muted", title)}`;
 	const available = Math.max(1, width - visibleWidth(prefix) - visibleWidth(pen.sep));
 	return `${prefix}${pen.dimSep}${oneLine(row.summary, available)}`;
 }
@@ -773,8 +790,12 @@ definePickerLook("omp.hub", (node, cx: PaintContext) => {
 	const term = (node.props() as { term?: HubLookTerm }).term;
 	const width = cx.width;
 	if (!term?.hub || width < 1) return { rows: [] };
-	const pen = penOf(cx.theme);
 	const hub = term.hub;
+	const hasRunning =
+		hub.section === "agents"
+			? (hub.agents.counts.running ?? 0) > 0 || hub.agents.loading
+			: hub.activity.rows.some(r => r.glyph?.symbol === "status.running");
+	const pen = penOf(cx, hasRunning);
 	const height = Math.max(1, hub.height);
 	const { lines, hits } =
 		hub.section === "activity"

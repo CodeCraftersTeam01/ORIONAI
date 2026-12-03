@@ -2,7 +2,10 @@ import { Router } from 'express';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { spawn } from 'child_process';
+import { spawn, execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 const router = Router();
 
@@ -318,6 +321,411 @@ router.post('/reveal', (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, message: `Gagal membuka folder: ${err.message}` });
   }
+});
+
+function resolveWorkspaceRoot(rawRoot) {
+  const candidate = typeof rawRoot === 'string' && rawRoot.trim() ? rawRoot.trim() : getDefaultWorkspacePath();
+  const resolved = path.resolve(candidate);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+    return null;
+  }
+  return resolved;
+}
+
+const FILE_WALK_SKIP = new Set([
+  ...IGNORED_DIRS,
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  'coverage',
+  '__pycache__',
+  'target',
+  '.venv',
+  'venv',
+]);
+
+async function runGit(cwd, args, maxBuffer = 4 * 1024 * 1024) {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', args, { cwd, maxBuffer, timeout: 15000 });
+    return { ok: true, stdout: stdout || '', stderr: stderr || '' };
+  } catch (err) {
+    return { ok: false, stdout: err.stdout || '', stderr: err.stderr || err.message || '' };
+  }
+}
+
+function splitDiffByFile(rawDiff) {
+  const map = {};
+  if (!rawDiff) return map;
+  const chunks = rawDiff.split(/^diff --git /m).filter(Boolean);
+  for (const chunk of chunks) {
+    const full = `diff --git ${chunk}`;
+    const headerMatch = full.match(/^diff --git a\/(.+?) b\/(.+?)$/m);
+    if (headerMatch) {
+      const filePath = headerMatch[2].replace(/^"|"$/g, '');
+      map[filePath] = full.slice(0, 120000);
+    }
+  }
+  return map;
+}
+
+function parseNumstat(output) {
+  const stats = {};
+  for (const line of String(output || '').split('\n')) {
+    if (!line.trim()) continue;
+    const parts = line.split('\t');
+    if (parts.length >= 3) {
+      const add = parts[0] === '-' ? 0 : parseInt(parts[0], 10) || 0;
+      const del = parts[1] === '-' ? 0 : parseInt(parts[1], 10) || 0;
+      const filePath = parts.slice(2).join('\t').trim();
+      stats[filePath] = { additions: add, deletions: del };
+    }
+  }
+  return stats;
+}
+
+// GET /api/workspace/git-review?root=<path>
+router.get('/git-review', async (req, res) => {
+  const root = resolveWorkspaceRoot(req.query.root);
+  if (!root) {
+    return res.status(404).json({ success: false, message: 'Workspace tidak ditemukan.' });
+  }
+  const check = await runGit(root, ['rev-parse', '--is-inside-work-tree']);
+  if (!check.ok || check.stdout.trim() !== 'true') {
+    return res.json({
+      success: true,
+      isGitRepo: false,
+      root,
+      branch: '',
+      summary: { additions: 0, deletions: 0, fileCount: 0 },
+      staged: [],
+      changes: [],
+      diffs: {},
+    });
+  }
+
+  const [branchRes, statusRes, unstagedStatRes, stagedStatRes, unstagedDiffRes, stagedDiffRes] = await Promise.all([
+    runGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(root, ['status', '--porcelain=v1', '-uall']),
+    runGit(root, ['diff', '--numstat']),
+    runGit(root, ['diff', '--cached', '--numstat']),
+    runGit(root, ['diff', '--no-color']),
+    runGit(root, ['diff', '--cached', '--no-color']),
+  ]);
+
+  const unstagedStats = parseNumstat(unstagedStatRes.stdout);
+  const stagedStats = parseNumstat(stagedStatRes.stdout);
+  const diffs = {
+    ...splitDiffByFile(stagedDiffRes.stdout),
+    ...splitDiffByFile(unstagedDiffRes.stdout),
+  };
+
+  const staged = [];
+  const changes = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+
+  for (const rawLine of statusRes.stdout.split('\n')) {
+    if (!rawLine || rawLine.length < 4) continue;
+    const x = rawLine[0];
+    const y = rawLine[1];
+    let relPath = rawLine.slice(3).trim();
+    if (relPath.includes(' -> ')) relPath = relPath.split(' -> ').pop().trim();
+    relPath = relPath.replace(/^"|"$/g, '');
+    const name = path.basename(relPath);
+    const dir = path.dirname(relPath) === '.' ? '' : path.dirname(relPath);
+
+    if (x !== ' ' && x !== '?') {
+      const st = stagedStats[relPath] || { additions: 0, deletions: 0 };
+      totalAdditions += st.additions;
+      totalDeletions += st.deletions;
+      staged.push({ path: relPath, name, dir, status: x, additions: st.additions, deletions: st.deletions });
+    }
+    if (y !== ' ' || x === '?') {
+      const statusCode = x === '?' ? 'U' : y;
+      let st = unstagedStats[relPath] || { additions: 0, deletions: 0 };
+      if (statusCode === 'U' && !diffs[relPath]) {
+        try {
+          const abs = path.join(root, relPath);
+          const stat = fs.statSync(abs);
+          if (stat.isFile() && stat.size <= 64 * 1024) {
+            const buf = fs.readFileSync(abs);
+            if (!buf.includes(0)) {
+              const lines = buf.toString('utf8').split('\n').slice(0, 300);
+              st = { additions: lines.length, deletions: 0 };
+              diffs[relPath] = `diff --git a/${relPath} b/${relPath}\nnew file\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`;
+            }
+          }
+        } catch {}
+      }
+      totalAdditions += st.additions;
+      totalDeletions += st.deletions;
+      changes.push({ path: relPath, name, dir, status: statusCode, additions: st.additions, deletions: st.deletions });
+    }
+  }
+
+  const uniqueFiles = new Set([...staged.map((f) => f.path), ...changes.map((f) => f.path)]);
+  res.json({
+    success: true,
+    isGitRepo: true,
+    root,
+    branch: branchRes.stdout.trim(),
+    summary: { additions: totalAdditions, deletions: totalDeletions, fileCount: uniqueFiles.size },
+    staged,
+    changes,
+    diffs,
+  });
+});
+
+// POST /api/workspace/git-commit
+router.post('/git-commit', async (req, res) => {
+  const root = resolveWorkspaceRoot(req.body?.root);
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const stageAll = req.body?.stageAll !== false;
+  if (!root) {
+    return res.status(404).json({ success: false, message: 'Workspace tidak ditemukan.' });
+  }
+  if (!message) {
+    return res.status(400).json({ success: false, message: 'Pesan commit wajib diisi.' });
+  }
+  if (stageAll) {
+    const addRes = await runGit(root, ['add', '-A']);
+    if (!addRes.ok) {
+      return res.status(400).json({ success: false, message: addRes.stderr || 'Gagal git add.' });
+    }
+  }
+  const commitRes = await runGit(root, ['commit', '-m', message]);
+  if (!commitRes.ok) {
+    return res.status(400).json({ success: false, message: commitRes.stderr || commitRes.stdout || 'Gagal commit.' });
+  }
+  res.json({ success: true, output: (commitRes.stdout || commitRes.stderr).trim() });
+});
+
+// GET /api/workspace/files?root=<path>&q=<query>&limit=80
+router.get('/files', async (req, res) => {
+  const root = resolveWorkspaceRoot(req.query.root);
+  if (!root) {
+    return res.status(404).json({ success: false, message: 'Workspace tidak ditemukan.' });
+  }
+  const query = String(req.query.q || '').trim().toLowerCase();
+  const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 80));
+  const collected = [];
+
+  // Prefer git ls-files when inside a git repo (fast, respects .gitignore, finds all files)
+  const gitList = await runGit(root, ['ls-files', '--cached', '--others', '--exclude-standard']);
+  if (gitList.ok && gitList.stdout) {
+    const relPaths = gitList.stdout.split('\n').filter(Boolean);
+    for (const relPath of relPaths) {
+      const name = path.basename(relPath);
+      if (query && !relPath.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) {
+        continue;
+      }
+      const fullPath = path.join(root, relPath);
+      let mtimeMs = 0;
+      let size = 0;
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile()) continue;
+        mtimeMs = st.mtimeMs;
+        size = st.size;
+      } catch {
+        continue;
+      }
+      const dirName = path.dirname(relPath) === '.' ? '' : path.dirname(relPath);
+      collected.push({
+        path: relPath,
+        name,
+        dir: dirName,
+        ext: path.extname(name).toLowerCase(),
+        mtimeMs,
+        size,
+      });
+    }
+  } else {
+    const MAX_SCAN = 8000;
+    let scanned = 0;
+
+    function walk(dir, depth) {
+      if (depth > 7 || scanned >= MAX_SCAN) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (scanned >= MAX_SCAN) break;
+        if (FILE_WALK_SKIP.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+          walk(fullPath, depth + 1);
+        } else if (entry.isFile()) {
+          scanned += 1;
+          const relPath = path.relative(root, fullPath).split(path.sep).join('/');
+          if (query && !relPath.toLowerCase().includes(query) && !entry.name.toLowerCase().includes(query)) {
+            continue;
+          }
+          let mtimeMs = 0;
+          let size = 0;
+          try {
+            const st = fs.statSync(fullPath);
+            mtimeMs = st.mtimeMs;
+            size = st.size;
+          } catch {}
+          const dirName = path.dirname(relPath) === '.' ? '' : path.dirname(relPath);
+          collected.push({
+            path: relPath,
+            name: entry.name,
+            dir: dirName,
+            ext: path.extname(entry.name).toLowerCase(),
+            mtimeMs,
+            size,
+          });
+        }
+      }
+    }
+
+    walk(root, 0);
+  }
+  collected.sort((a, b) => {
+    if (query) {
+      const aName = a.name.toLowerCase().startsWith(query) ? 1 : 0;
+      const bName = b.name.toLowerCase().startsWith(query) ? 1 : 0;
+      if (aName !== bName) return bName - aName;
+    }
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  res.json({
+    success: true,
+    root,
+    total: collected.length,
+    files: collected.slice(0, limit),
+  });
+});
+
+// GET /api/workspace/file?root=<path>&file=<relPath>
+router.get('/file', (req, res) => {
+  const root = resolveWorkspaceRoot(req.query.root);
+  const rel = typeof req.query.file === 'string' ? req.query.file.trim() : '';
+  if (!root || !rel) {
+    return res.status(400).json({ success: false, message: 'Parameter root dan file wajib diisi.' });
+  }
+  const resolved = path.resolve(root, rel);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    return res.status(403).json({ success: false, message: 'Akses di luar workspace ditolak.' });
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    return res.status(404).json({ success: false, message: 'File tidak ditemukan.' });
+  }
+  try {
+    const stat = fs.statSync(resolved);
+    const MAX_SIZE = 512 * 1024;
+    if (stat.size > MAX_SIZE) {
+      return res.json({
+        success: true,
+        path: rel,
+        name: path.basename(resolved),
+        size: stat.size,
+        isBinary: false,
+        truncated: true,
+        content: fs.readFileSync(resolved, 'utf8').slice(0, MAX_SIZE),
+      });
+    }
+    const buf = fs.readFileSync(resolved);
+    const isBinary = buf.subarray(0, 8000).includes(0);
+    const content = isBinary ? '' : buf.toString('utf8');
+    res.json({
+      success: true,
+      path: rel,
+      name: path.basename(resolved),
+      size: stat.size,
+      isBinary,
+      truncated: false,
+      lineCount: isBinary ? 0 : content.split('\n').length,
+      content,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/workspace/terminal/exec
+router.post('/terminal/exec', (req, res) => {
+  const root = resolveWorkspaceRoot(req.body?.root);
+  if (!root) {
+    return res.status(404).json({ success: false, message: 'Workspace tidak ditemukan.' });
+  }
+  const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+  const rawCwd = typeof req.body?.cwd === 'string' && req.body.cwd.trim() ? path.resolve(req.body.cwd.trim()) : root;
+  const cwd = fs.existsSync(rawCwd) && fs.statSync(rawCwd).isDirectory() ? rawCwd : root;
+  const promptUser = os.userInfo().username || 'user';
+  const promptHost = os.hostname().replace(/\.local$/, '');
+
+  if (!command) {
+    return res.json({ success: true, stdout: '', stderr: '', exitCode: 0, cwd, promptUser, promptHost });
+  }
+
+  const marker = '__ORION_PWD_MARKER__';
+  const isWin = process.platform === 'win32';
+  const shellBin = isWin ? 'cmd.exe' : (process.env.SHELL || '/bin/zsh');
+  const wrappedCmd = isWin
+    ? `${command} & echo ${marker} & cd`
+    : `${command}\n__orion_rc=$?\nprintf "\\n${marker}%s\\n" "$PWD"\nexit $__orion_rc`;
+  const shellArgs = isWin ? ['/c', wrappedCmd] : ['-c', wrappedCmd];
+
+  const child = spawn(shellBin, shellArgs, {
+    cwd,
+    env: { ...process.env, TERM: 'dumb', FORCE_COLOR: '0' },
+  });
+
+  let stdout = '';
+  let stderr = '';
+  let finished = false;
+  const MAX_OUT = 256 * 1024;
+
+  const timer = setTimeout(() => {
+    if (!finished) {
+      child.kill('SIGTERM');
+    }
+  }, 30000);
+
+  child.stdout.on('data', (chunk) => {
+    if (stdout.length < MAX_OUT) stdout += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk) => {
+    if (stderr.length < MAX_OUT) stderr += chunk.toString('utf8');
+  });
+
+  child.on('error', (err) => {
+    clearTimeout(timer);
+    if (finished) return;
+    finished = true;
+    res.status(500).json({ success: false, message: err.message });
+  });
+
+  child.on('close', (code) => {
+    clearTimeout(timer);
+    if (finished) return;
+    finished = true;
+    let nextCwd = cwd;
+    const idx = stdout.lastIndexOf(marker);
+    if (idx !== -1) {
+      const after = stdout.slice(idx + marker.length).trim().split('\n')[0]?.trim();
+      if (after && fs.existsSync(after)) nextCwd = after;
+      stdout = stdout.slice(0, idx).replace(/\n$/, '');
+    }
+    res.json({
+      success: true,
+      stdout,
+      stderr: stderr.replace(/\n$/, ''),
+      exitCode: typeof code === 'number' ? code : 0,
+      cwd: nextCwd,
+      promptUser,
+      promptHost,
+    });
+  });
 });
 
 export default router;

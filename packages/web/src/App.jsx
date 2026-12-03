@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Menu,
   Download,
@@ -45,7 +45,7 @@ import {
 import AuroraBackground from './components/AuroraBackground';
 import OrionLogo from './components/OrionLogo';
 import LoginPage from './components/LoginPage';
-import SideQuestionPane from './components/SideQuestionPane';
+import WorkspaceSidePane from './components/WorkspaceSidePane';
 
 function GithubIcon({ size = 15, className = '' }) {
   return (
@@ -119,6 +119,36 @@ function ViewLoadingFallback() {
   );
 }
 
+function formatWorkedDuration(msg) {
+  let ms = Number(msg?.workDurationMs) || 0;
+  if (!ms) {
+    const tl = Array.isArray(msg?.timeline) ? msg.timeline : [];
+    for (const item of tl) {
+      if (item?.kind === 'thought' && Number(item.durationMs) > 0) ms += Number(item.durationMs);
+      if (item?.kind === 'tool' && Number(item.toolCall?.durationMs) > 0) ms += Number(item.toolCall.durationMs);
+    }
+    if (!ms && Array.isArray(msg?.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (Number(tc?.durationMs) > 0) ms += Number(tc.durationMs);
+      }
+    }
+  }
+  if (ms >= 60000) {
+    const mins = Math.max(1, Math.round(ms / 60000));
+    return `Worked for ${mins}m`;
+  }
+  if (ms >= 1000) {
+    const secs = Math.max(1, Math.round(ms / 1000));
+    return `Worked for ${secs}s`;
+  }
+  const steps = Array.isArray(msg?.timeline)
+    ? msg.timeline.filter((i) => i.kind === 'tool' || i.kind === 'thought').length
+    : Array.isArray(msg?.toolCalls)
+    ? msg.toolCalls.length
+    : 0;
+  return steps > 0 ? `Worked for ${steps} steps` : 'Worked for <1s';
+}
+
 function formatUserFacingError(errMessage) {
   if (!errMessage) {
     return '⚠️ **Gagal Terhubung ke Server AI**\n\nServer AI saat ini sedang tidak dapat dijangkau. Silakan periksa koneksi Anda dan coba lagi.';
@@ -126,7 +156,21 @@ function formatUserFacingError(errMessage) {
 
   const msg = errMessage.toLowerCase();
 
-  // 1. API Key specific issues
+  // 1. Quota / Budget / Credit exhausted (check before API Key so messages like "Daily API Key budget exceeded" aren't misclassified)
+  if (
+    /insufficient_quota|daily_budget_exceeded|budget\s*exceeded|quota|kuota|insufficient\s*(balance|credit|fund|quota)|credit\s*(exhausted|exceeded|limit|low)|billing|saldo\s*habis|usage\s*limit|spending\s*limit|\b402\b/i.test(
+      errMessage
+    )
+  ) {
+    return `⚠️ **Kuota / Batas Anggaran AI Habis**\n\nKuota atau batas pemakaian API untuk akun/model ini telah habis. Silakan tunggu hingga jadwal reset atau periksa paket/billing Anda.\n\nDetail: \`${errMessage}\``;
+  }
+
+  // 2. Generic Rate limiting (429 without quota/budget keywords)
+  if (/\b429\b|rate\s*limit|too\s*many\s*requests/i.test(errMessage)) {
+    return `⚠️ **Batas Permintaan Tercapai (Rate Limit)**\n\nTerlalu banyak permintaan dalam waktu singkat. Silakan tunggu beberapa saat sebelum mencoba lagi.\n\nDetail: \`${errMessage}\``;
+  }
+
+  // 3. API Key / Auth specific issues
   if (
     msg.includes('api key') ||
     msg.includes('apikey') ||
@@ -139,11 +183,11 @@ function formatUserFacingError(errMessage) {
     return `⚠️ **API Key Belum Diisi / Tidak Valid**\n\n${
       errMessage.includes('⚠️')
         ? errMessage
-        : 'API Key untuk model ini belum dimasukkan atau tidak valid. Silakan buka menu **Provider** dan periksa kembali API Key Anda.'
+        : `API Key untuk model ini belum dimasukkan atau tidak valid. Silakan buka menu **Provider** dan periksa kembali API Key Anda.\n\nDetail: \`${errMessage}\``
     }`;
   }
 
-  // 2. Server connectivity / 502 / Offline / Load failed
+  // 4. Server connectivity / 502 / Offline / Load failed
   if (
     msg.includes('load failed') ||
     msg.includes('failed to fetch') ||
@@ -157,12 +201,7 @@ function formatUserFacingError(errMessage) {
     return '⚠️ **Server AI Tidak Dapat Dihubungi**\n\nServer penyedia model AI saat ini sedang offline atau tidak dapat dijangkau. Silakan periksa koneksi internet Anda atau coba beberapa saat lagi.';
   }
 
-  // 3. Rate limiting / Kuota
-  if (msg.includes('429') || msg.includes('rate limit') || msg.includes('quota')) {
-    return '⚠️ **Batas Permintaan Tercapai (Rate Limit)**\n\nTerlalu banyak permintaan dalam waktu singkat atau kuota habis. Silakan tunggu beberapa saat sebelum mencoba lagi.';
-  }
-
-// 4. Default clean error message
+  // 5. Default clean error message
   return `⚠️ **Terjadi Kendala Layanan**\n\n${errMessage}`;
 }
 
@@ -482,6 +521,39 @@ export default function App() {
   const skipAutoQueueRef = useRef(false);
   const forceDispatchNextRef = useRef(null);
   const [isSideQuestionOpen, setIsSideQuestionOpen] = useState(false);
+  const [rightPaneTabRequest, setRightPaneTabRequest] = useState({ tab: null, nonce: 0 });
+  const [btwPaneWidth, setBtwPaneWidth] = useState(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('orion_btw_pane_width') || '', 10);
+      if (Number.isFinite(saved)) return Math.min(900, Math.max(300, saved));
+    } catch {}
+    return 500;
+  });
+  const handleBtwWidthChange = useCallback((nextWidth) => {
+    const maxW = typeof window !== 'undefined'
+      ? Math.max(300, Math.min(900, Math.floor(window.innerWidth * 0.65)))
+      : 900;
+    const clamped = Math.min(maxW, Math.max(300, Math.round(nextWidth)));
+    setBtwPaneWidth(clamped);
+    try {
+      localStorage.setItem('orion_btw_pane_width', String(clamped));
+    } catch {}
+    if (typeof window !== 'undefined') {
+      const remainingWithExpandedSidebar = window.innerWidth - 260 - clamped;
+      if (remainingWithExpandedSidebar < 460) {
+        setIsSidebarCollapsed(true);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const maxW = Math.max(300, Math.min(900, Math.floor(window.innerWidth * 0.65)));
+      setBtwPaneWidth((prev) => (prev > maxW ? maxW : prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [btwTopics, setBtwTopics] = useState([]);
   const [activeBtwTopicId, setActiveBtwTopicId] = useState(null);
   const [isBtwStreaming, setIsBtwStreaming] = useState(false);
@@ -501,8 +573,17 @@ export default function App() {
       return false;
     }
   });
+
+  // Auto-collapse left sidebar when right workspace pane leaves main chat column too narrow
+  useEffect(() => {
+    if (!isSideQuestionOpen || isSidebarCollapsed || typeof window === 'undefined') return;
+    if (window.innerWidth - 260 - btwPaneWidth < 460) {
+      setIsSidebarCollapsed(true);
+    }
+  }, [isSideQuestionOpen, btwPaneWidth, isSidebarCollapsed]);
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState(null);
+  const [expandedWorkedMap, setExpandedWorkedMap] = useState({});
   const [toast, setToast] = useState(null);
 
   // Global Cmd+K / Ctrl+K keyboard shortcut to open Search Palette
@@ -2170,6 +2251,10 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
   );
 
   const messagesEndRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const isUserAtBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const lastAutoOpenedSwarmRef = useRef('');
   const abortControllerRef = useRef(null);
   const warmedSessionKeysRef = useRef(new Set());
 
@@ -2288,12 +2373,24 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
             if (!local) return srv;
             const localMsgs = local.messages || [];
             const srvMsgs = srv.messages || [];
-            if (localMsgs.length > srvMsgs.length) {
+            const lastLocal = localMsgs[localMsgs.length - 1];
+            if (localMsgs.length > srvMsgs.length || (lastLocal && (lastLocal.aborted || lastLocal.isError))) {
               return {
                 ...srv,
                 title: local.title || srv.title,
                 messages: localMsgs,
               };
+            }
+            // Preserve local workDurationMs metadata on matching messages
+            if (srvMsgs.length === localMsgs.length) {
+              const withMeta = srvMsgs.map((sm, idx) => {
+                const lm = localMsgs[idx];
+                if (lm && lm.role === sm.role && lm.workDurationMs && !sm.workDurationMs) {
+                  return { ...sm, workDurationMs: lm.workDurationMs };
+                }
+                return sm;
+              });
+              return { ...srv, messages: withMeta };
             }
             return srv;
           });
@@ -2308,19 +2405,49 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           return merged;
         });
 
-        const urlSessionParam = (() => {
+        const { urlSessionParam, urlCwdParam } = (() => {
           try {
-            return new URLSearchParams(window.location.search).get('session')?.trim() || null;
+            const sp = new URLSearchParams(window.location.search);
+            return {
+              urlSessionParam: sp.get('session')?.trim() || null,
+              urlCwdParam: sp.get('cwd')?.trim() || null,
+            };
           } catch {
-            return null;
+            return { urlSessionParam: null, urlCwdParam: null };
           }
         })();
-        if (urlSessionParam && serverSessions.some((s) => s.id === urlSessionParam)) {
+
+        if (urlSessionParam && !serverSessions.some((s) => s.id === urlSessionParam)) {
+          const folderTitle = urlCwdParam
+            ? urlCwdParam.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Percakapan Baru'
+            : 'Percakapan Baru';
+          setSessions((prev) => {
+            if (prev.some((s) => s.id === urlSessionParam)) return prev;
+            const freshSession = {
+              id: urlSessionParam,
+              title: folderTitle,
+              projectPath: urlCwdParam || null,
+              createdAt: new Date().toISOString(),
+              messages: [],
+              source: 'cli',
+            };
+            return [freshSession, ...prev];
+          });
+        }
+
+        if (urlSessionParam) {
           if (activeSessionId !== urlSessionParam) {
             setActiveSessionId(urlSessionParam);
           }
           setCurrentView('chat');
-        } else if (serverActiveId && serverActiveId !== activeSessionId) {
+          try {
+            window.history.replaceState({}, '', `${window.location.pathname}?view=chat`);
+          } catch {}
+        } else if (
+          serverActiveId &&
+          (!activeSessionId || activeSessionId === 'session-default') &&
+          serverActiveId !== activeSessionId
+        ) {
           setActiveSessionId(serverActiveId);
         }
       }
@@ -2384,24 +2511,98 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     };
   }, [fetchServerSessions]);
 
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 140) {
+      isUserAtBottomRef.current = true;
+    } else if (el.scrollTop < lastScrollTopRef.current - 2) {
+      // Only disengage auto-scroll when the user actually scrolls upward, not when new content expands below
+      isUserAtBottomRef.current = false;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
   const isScrollingRef = useRef(false);
-  const scrollToBottom = (instant = false) => {
-    if (!messagesEndRef.current) return;
+  const scrollToBottom = (instant = false, force = false) => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (!force && !isUserAtBottomRef.current) return;
     if (instant || isGenerating) {
       if (isScrollingRef.current) return;
       isScrollingRef.current = true;
       requestAnimationFrame(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+        if (force || isUserAtBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+          lastScrollTopRef.current = el.scrollTop;
+        }
         isScrollingRef.current = false;
       });
     } else {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      lastScrollTopRef.current = el.scrollHeight;
     }
   };
+
+  useEffect(() => {
+    isUserAtBottomRef.current = true;
+    lastAutoOpenedSwarmRef.current = '';
+  }, [activeSessionId]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
   const messages = activeSession ? activeSession.messages : [];
   const activeProjectPath = activeSession?.projectPath || null;
+
+  const openSubagentsPane = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const targetW = Math.max(340, Math.min(640, Math.round(window.innerWidth * 0.4)));
+      handleBtwWidthChange(targetW);
+    }
+    setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab: 'subagents', nonce: prev.nonce + 1 }));
+  }, [handleBtwWidthChange]);
+
+  const subagentSwarms = useMemo(() => {
+    if (currentView !== 'chat') return [];
+    const list = [];
+    for (const m of messages || []) {
+      const sources = [];
+      if (Array.isArray(m.timeline)) {
+        for (const item of m.timeline) {
+          if (item?.toolCall) sources.push(item.toolCall);
+        }
+      } else if (Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) sources.push(tc);
+      }
+      for (const tc of sources) {
+        const name = String(tc?.tool || tc?.toolName || tc?.name || '').toLowerCase();
+        if (name === 'task' || name === 'swarm' || name === 'workpool') {
+          list.push({
+            id: tc.id || `${m.id}-swarm-${list.length}`,
+            messageId: m.id,
+            status: tc.status || 'completed',
+            args: tc.args,
+            swarm: tc.result?.swarm || null,
+          });
+        }
+      }
+    }
+    return list;
+  }, [messages, currentView]);
+
+  // Auto-open right sidebar at ~40% width ONLY when AI is actively generating a new subagent swarm
+  useEffect(() => {
+    if (!isGenerating || currentView !== 'chat' || subagentSwarms.length === 0) return;
+    const lastMsg = messages[messages.length - 1];
+    const latest = subagentSwarms[subagentSwarms.length - 1];
+    if (!lastMsg || latest.messageId !== lastMsg.id) return;
+    const hasRunning = latest.status === 'running' || (latest.swarm?.running || 0) > 0;
+    if (hasRunning && latest.id && lastAutoOpenedSwarmRef.current !== latest.id) {
+      lastAutoOpenedSwarmRef.current = latest.id;
+      openSubagentsPane();
+    }
+  }, [isGenerating, currentView, messages, subagentSwarms, openSubagentsPane]);
   const activeProjectName = activeSession?.projectName || null;
 
   const handleSelectProject = async (projectPath, projectName) => {
@@ -2631,6 +2832,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     if (!question || isBtwStreaming) return;
 
     setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab: 'btw', nonce: prev.nonce + 1 }));
     setIsBtwStreaming(true);
 
     const existingTopic = topicIdOverride
@@ -2643,10 +2845,24 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     const newTurn = {
       question,
       answer: '',
+      timeline: [],
+      toolCalls: [],
       status: 'running',
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+
+    const mainContextSummary = !existingTopic
+      ? (messages || [])
+          .slice(-6)
+          .map((m) => {
+            const roleLabel = m.role === 'user' ? 'User' : 'Assistant';
+            const snippet = String(m.content || '').trim().slice(0, 500);
+            return snippet ? `${roleLabel}: ${snippet}` : '';
+          })
+          .filter(Boolean)
+          .join('\n')
+      : '';
 
     setBtwTopics((prev) => {
       if (existingTopic) {
@@ -2669,6 +2885,22 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
     let realTopicId = existingTopic?.id || optimisticId;
 
+    const updateLatestBtwTurn = (recordId, updater) => {
+      const matchId = recordId || realTopicId;
+      setBtwTopics((prev) =>
+        prev.map((t) => {
+          if (t.id !== matchId && t.id !== optimisticId && t.id !== realTopicId) return t;
+          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
+          if (followUps.length > 0) {
+            const lastIdx = followUps.length - 1;
+            followUps[lastIdx] = updater({ ...followUps[lastIdx] });
+            return { ...t, followUps };
+          }
+          return updater({ ...t });
+        })
+      );
+    };
+
     const upsertRecord = (record) => {
       if (!record?.id) return;
       realTopicId = record.id;
@@ -2687,24 +2919,147 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       setActiveBtwTopicId((prevId) => (prevId === optimisticId || !prevId ? record.id : prevId));
     };
 
-    const appendDelta = (recordId, delta) => {
-      if (!delta) return;
-      const matchId = recordId || realTopicId;
-      setBtwTopics((prev) =>
-        prev.map((t) => {
-          if (t.id !== matchId && t.id !== optimisticId && t.id !== realTopicId) return t;
-          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
-          if (followUps.length > 0) {
-            const lastIdx = followUps.length - 1;
-            followUps[lastIdx] = {
-              ...followUps[lastIdx],
-              answer: `${followUps[lastIdx].answer || ''}${delta}`,
-            };
-            return { ...t, followUps };
+    const applyBtwAgentEvent = (parsed) => {
+      const recId = parsed.recordId || realTopicId;
+      if (parsed.type === 'btw_delta' || parsed.type === 'text_delta') {
+        const delta = parsed.delta || '';
+        if (!delta) return;
+        updateLatestBtwTurn(recId, (turn) => ({
+          ...turn,
+          answer: `${turn.answer || ''}${delta}`,
+        }));
+      } else if (parsed.type === 'agent_thought_start') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          if (!timeline.some((i) => i.id === id)) {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: '',
+              isStreaming: true,
+              startedAt: parsed.startedAt || Date.now(),
+            });
           }
-          return { ...t, answer: `${t.answer || ''}${delta}` };
-        })
-      );
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'agent_thought_chunk') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          const idx = timeline.findIndex((i) => i.id === id);
+          if (idx !== -1) {
+            timeline[idx] = {
+              ...timeline[idx],
+              thought: `${timeline[idx].thought || ''}${parsed.chunk || ''}`,
+              isStreaming: true,
+            };
+          } else {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: parsed.chunk || '',
+              isStreaming: true,
+              startedAt: Date.now(),
+            });
+          }
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'agent_thought_done' || parsed.type === 'agent_thought') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          const idx = timeline.findIndex((i) => i.id === id);
+          if (idx !== -1) {
+            timeline[idx] = {
+              ...timeline[idx],
+              thought: parsed.thought || parsed.content || timeline[idx].thought,
+              isStreaming: false,
+              durationMs: parsed.durationMs ?? (Date.now() - (timeline[idx].startedAt || Date.now())),
+            };
+          } else if ((parsed.thought || parsed.content || '').trim()) {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: parsed.thought || parsed.content || '',
+              isStreaming: false,
+              durationMs: parsed.durationMs ?? 0,
+            });
+          }
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'tool_call_start') {
+        const newTc = {
+          id: parsed.toolCallId,
+          tool: parsed.tool,
+          args: parsed.args,
+          status: parsed.needsApproval ? 'waiting_approval' : 'running',
+          reason: parsed.reason,
+          step: parsed.step,
+        };
+        updateLatestBtwTurn(recId, (turn) => {
+          const toolCalls = [
+            ...(Array.isArray(turn.toolCalls) ? turn.toolCalls : []).filter((t) => t.id !== newTc.id),
+            newTc,
+          ];
+          const timeline = [
+            ...(Array.isArray(turn.timeline) ? turn.timeline : []).filter(
+              (i) => !(i.kind === 'tool' && i.id === newTc.id)
+            ),
+            { id: newTc.id, kind: 'tool', toolCall: newTc },
+          ];
+          return { ...turn, toolCalls, timeline };
+        });
+      } else if (
+        parsed.type === 'tool_call_update' ||
+        parsed.type === 'tool_call_complete' ||
+        parsed.type === 'tool_call_waiting_choice' ||
+        parsed.type === 'tool_call_waiting_approval' ||
+        parsed.type === 'tool_call_running' ||
+        parsed.type === 'tool_call_rejected'
+      ) {
+        const patch = {};
+        if (parsed.type === 'tool_call_update') {
+          patch.result = parsed.result;
+          const swarm = parsed.result?.swarm;
+          if (swarm) {
+            patch.status = swarm.running > 0 ? 'running' : (swarm.failed > 0 && swarm.completed === 0 ? 'error' : 'completed');
+          }
+        } else if (parsed.type === 'tool_call_complete') {
+          const swarmStillRunning = parsed.result?.swarm?.running > 0;
+          patch.status = parsed.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed');
+          patch.result = parsed.result;
+          patch.durationMs = parsed.durationMs;
+          patch.durationSec = parsed.durationSec;
+          patch.summary = parsed.summary;
+        } else if (parsed.type === 'tool_call_waiting_choice') {
+          patch.status = 'waiting_choice';
+          patch.question = parsed.question;
+          patch.options = parsed.options;
+        } else if (parsed.type === 'tool_call_waiting_approval') {
+          patch.status = 'waiting_approval';
+          patch.reason = parsed.reason;
+        } else if (parsed.type === 'tool_call_running') {
+          patch.status = 'running';
+        } else if (parsed.type === 'tool_call_rejected') {
+          patch.status = 'rejected';
+        }
+
+        updateLatestBtwTurn(recId, (turn) => {
+          const toolCalls = (Array.isArray(turn.toolCalls) ? turn.toolCalls : []).map((t) =>
+            t.id === parsed.toolCallId ? { ...t, ...patch } : t
+          );
+          const timeline = (Array.isArray(turn.timeline) ? turn.timeline : []).map((i) =>
+            i.kind === 'tool' && i.id === parsed.toolCallId
+              ? { ...i, toolCall: { ...i.toolCall, ...patch } }
+              : i
+          );
+          return { ...turn, toolCalls, timeline };
+        });
+      }
     };
 
     const applyTerminalStatus = (status, errorMessage) => {
@@ -2740,6 +3095,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           reasoningTier,
           customProvider: activeCustomProvider,
           orionApiKey: userOrionApiKey,
+          mainContextSummary,
         }),
         signal: controller.signal,
       });
@@ -2765,12 +3121,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               const parsed = JSON.parse(line.slice(6));
               if (parsed.type === 'btw_record' && parsed.record) {
                 upsertRecord(parsed.record);
-              } else if (parsed.type === 'btw_delta') {
-                appendDelta(parsed.recordId, parsed.delta);
               } else if (parsed.type === 'btw_done' && parsed.record) {
                 upsertRecord(parsed.record);
               } else if (parsed.type === 'btw_error') {
                 applyTerminalStatus('error', parsed.message);
+              } else {
+                applyBtwAgentEvent(parsed);
               }
             } catch {}
           }
@@ -2799,6 +3155,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       setInput('');
       setActiveSkill(null);
       setIsSideQuestionOpen(true);
+      setRightPaneTabRequest((prev) => ({ tab: 'btw', nonce: prev.nonce + 1 }));
       if (args) {
         handleSendBtwQuestion(args, null);
       } else {
@@ -3045,7 +3402,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       ? (reasoningTier || 'medium')
       : (modelSupportsReasoning ? reasoningTier : null);
 
-    const aiMessageId = `msg-ai-${Date.now()}`;
+    const workStartedAt = Date.now();
+    const aiMessageId = `msg-ai-${workStartedAt}`;
     const initialAiMessage = {
       id: aiMessageId,
       role: 'assistant',
@@ -3054,6 +3412,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       isVisionTask: isVisionRouted,
       reasoningTier: activeReasoningTier,
       customProvider: activeCustomProvider,
+      workStartedAt,
       timestamp: new Date().toISOString(),
     };
 
@@ -3393,6 +3752,18 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               } else if (parsed.type === 'agent_chunk') {
                 if (parsed.chunk) {
                   accumulated += parsed.chunk;
+                  const lastItem = timelineList[timelineList.length - 1];
+                  if (lastItem && lastItem.kind === 'text') {
+                    timelineList = [
+                      ...timelineList.slice(0, -1),
+                      { ...lastItem, text: `${lastItem.text || ''}${parsed.chunk}` },
+                    ];
+                  } else {
+                    timelineList = [
+                      ...timelineList,
+                      { kind: 'text', id: `text-${timelineList.length}-${Date.now()}`, text: parsed.chunk },
+                    ];
+                  }
                   hasNewChunk = true;
                 }
               } else if (parsed.type === 'agent_done') {
@@ -3401,7 +3772,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                     ? { ...item, isStreaming: false, durationMs: item.durationMs ?? (Date.now() - (item.startedAt || Date.now())) }
                     : item
                 );
-                accumulated = parsed.finalAnswer || accumulated;
+                if (parsed.finalAnswer) {
+                  accumulated = parsed.finalAnswer;
+                  const hasAnyText = timelineList.some((i) => i.kind === 'text' && i.text && i.text.trim());
+                  if (!hasAnyText) {
+                    timelineList = [
+                      ...timelineList,
+                      { kind: 'text', id: `text-final-${Date.now()}`, text: parsed.finalAnswer },
+                    ];
+                  }
+                }
                 commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'stream_end') {
                 if (parsed.result?.cliSessionId) {
@@ -3490,6 +3870,21 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         );
       }
 
+      // Save total work duration on the completed assistant message
+      const totalWorkMs = Math.max(100, Date.now() - workStartedAt);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === (promotedCliSession?.id || targetSessionId)
+            ? {
+                ...s,
+                messages: (s.messages || []).map((m) =>
+                  m.id === aiMessageId ? { ...m, workDurationMs: totalWorkMs } : m
+                ),
+              }
+            : s
+        )
+      );
+
       soundEffects.playReceive();
     } catch (err) {
       console.error('Failed to get response:', err);
@@ -3500,23 +3895,41 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       const isAbort = err.name === 'AbortError' || err.message?.includes('aborted');
       if (isAbort) {
-        if (!accumulated.trim()) {
-          setSessions((prev) =>
-            prev.map((s) => {
-              if (s.id === targetSessionId) {
-                return {
-                  ...s,
-                  messages: (s.messages || []).map((m) =>
-                    m.id === aiMessageId ? { ...m, content: 'Respon dihentikan oleh pengguna.' } : m
-                  ),
-                };
-              }
-              return s;
-            })
-          );
-        } else {
-          commitUpdate(accumulated);
-        }
+        const abortDurationMs = Math.max(100, Date.now() - workStartedAt);
+        const finalizedTimeline = timelineList.map((item) => {
+          if (item.kind === 'thought' && item.isStreaming) {
+            return { ...item, isStreaming: false, durationMs: item.durationMs ?? (Date.now() - (item.startedAt || workStartedAt)) };
+          }
+          if (item.kind === 'tool' && item.toolCall?.status === 'running') {
+            return { ...item, toolCall: { ...item.toolCall, status: 'rejected' } };
+          }
+          return item;
+        });
+        const finalizedTools = toolCallsList.map((tc) =>
+          tc.status === 'running' ? { ...tc, status: 'rejected' } : tc
+        );
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: (s.messages || []).map((m) =>
+                  m.id === aiMessageId
+                    ? {
+                        ...m,
+                        content: accumulated.trim() ? accumulated : 'Respon dihentikan oleh pengguna.',
+                        aborted: true,
+                        workDurationMs: abortDurationMs,
+                        ...(finalizedTools.length > 0 ? { toolCalls: finalizedTools } : {}),
+                        ...(finalizedTimeline.length > 0 ? { timeline: finalizedTimeline } : {}),
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
         return;
       }
 
@@ -3810,8 +4223,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 type="button"
                 className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
                 onClick={() => setIsSideQuestionOpen((prev) => !prev)}
-                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
-                aria-label="Buka atau tutup Side Question"
+                title="Panel Workspace (Review, Open File, Terminal, Side Question)"
+                aria-label="Buka atau tutup Panel Workspace"
               >
                 <PanelRight size={14} />
               </button>
@@ -3908,8 +4321,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 type="button"
                 className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
                 onClick={() => setIsSideQuestionOpen((prev) => !prev)}
-                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
-                aria-label="Buka atau tutup Side Question"
+                title="Panel Workspace (Review, Open File, Terminal, Side Question)"
+                aria-label="Buka atau tutup Panel Workspace"
               >
                 <PanelRight size={14} />
               </button>
@@ -4013,7 +4426,11 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           <div className={`chat-workspace-split ${isSideQuestionOpen ? 'has-side-pane' : ''}`}>
             <div className="chat-primary-column">
             {/* Message Stream or Unified Spatial Hero (Seamless shared elements) */}
-            <div className={`messages-container ${(messages.length === 0 || currentView === 'dashboard') ? 'is-empty' : ''}`}>
+            <div
+              ref={messagesContainerRef}
+              onScroll={handleMessagesScroll}
+              className={`messages-container ${(messages.length === 0 || currentView === 'dashboard') ? 'is-empty' : ''}`}
+            >
               {(messages.length === 0 || currentView === 'dashboard') ? (
                 /* Unified Hero Container (Persists seamlessly across Dashboard & Chat) */
                 <div className={`welcome-hero-container ${currentView === 'dashboard' ? 'is-dashboard-mode' : 'is-chat-mode'}`}>
@@ -4193,53 +4610,136 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                           </div>
                         ) : (
                           <div className="ai-message-wrapper">
-                            {Array.isArray(msg.timeline) && msg.timeline.length > 0 ? (
-                              <div className="agent-timeline">
-                                {msg.timeline.map((item) =>
-                                  item.kind === 'thought' ? (
-                                    <ThoughtBlock
-                                      key={item.id}
-                                      thought={item.thought}
-                                      isStreaming={Boolean(item.isStreaming && isGenerating && isStreamingThis)}
-                                      durationMs={item.durationMs}
-                                      startedAt={item.startedAt}
-                                    />
-                                  ) : (
+                            {(() => {
+                              const isActivelyStreamingMsg = Boolean(isGenerating && isStreamingThis);
+                              const rawTimeline = Array.isArray(msg.timeline) ? msg.timeline : [];
+                              const rawToolCalls = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
+                              const hasWorkItems =
+                                rawTimeline.some((i) => i.kind === 'thought' || i.kind === 'tool') ||
+                                rawToolCalls.length > 0;
+                              const isWorkedExpanded = Boolean(expandedWorkedMap[msg.id]);
+
+                              // Separate trailing final text from collapsible work steps once done
+                              let workTimeline = rawTimeline;
+                              let finalAnswerContent = msg.content || '';
+                              if (!isActivelyStreamingMsg && hasWorkItems && rawTimeline.length > 0) {
+                                const lastTl = rawTimeline[rawTimeline.length - 1];
+                                if (lastTl && lastTl.kind === 'text' && lastTl.text && lastTl.text.trim()) {
+                                  workTimeline = rawTimeline.slice(0, -1);
+                                  finalAnswerContent = lastTl.text;
+                                }
+                              }
+
+                              const renderTimelineItems = (items) => (
+                                <div className="agent-timeline">
+                                  {items.map((item, tIdx) =>
+                                    item.kind === 'thought' ? (
+                                      <ThoughtBlock
+                                        key={item.id}
+                                        thought={item.thought}
+                                        isStreaming={Boolean(item.isStreaming && isActivelyStreamingMsg)}
+                                        durationMs={item.durationMs}
+                                        startedAt={item.startedAt}
+                                      />
+                                    ) : item.kind === 'text' ? (
+                                      <div key={item.id} className="agent-timeline-text">
+                                        <FormattedMessage
+                                          content={item.text}
+                                          isStreaming={Boolean(isActivelyStreamingMsg && tIdx === items.length - 1)}
+                                        />
+                                      </div>
+                                    ) : (
+                                      <ToolCallBlock
+                                        key={item.id}
+                                        toolCall={item.toolCall}
+                                        onApprove={handleApproveTool}
+                                        onReject={handleRejectTool}
+                                        onChooseOption={handleChooseOption}
+                                        onOpenSubagents={openSubagentsPane}
+                                      />
+                                    )
+                                  )}
+                                </div>
+                              );
+
+                              const renderLegacyTools = () => (
+                                <div className="agent-timeline agent-tool-calls-container">
+                                  {rawToolCalls.map((tc) => (
                                     <ToolCallBlock
-                                      key={item.id}
-                                      toolCall={item.toolCall}
+                                      key={tc.id}
+                                      toolCall={tc}
                                       onApprove={handleApproveTool}
                                       onReject={handleRejectTool}
                                       onChooseOption={handleChooseOption}
+                                      onOpenSubagents={openSubagentsPane}
                                     />
-                                  )
-                                )}
-                              </div>
-                            ) : Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 ? (
-                              <div className="agent-timeline agent-tool-calls-container">
-                                {msg.toolCalls.map((tc) => (
-                                  <ToolCallBlock
-                                    key={tc.id}
-                                    toolCall={tc}
-                                    onApprove={handleApproveTool}
-                                    onReject={handleRejectTool}
-                                    onChooseOption={handleChooseOption}
-                                  />
-                                ))}
-                              </div>
-                            ) : null}
-                            {msg.content === '' ? (
-                              isGenerating &&
-                              isStreamingThis &&
-                              !(Array.isArray(msg.timeline) && msg.timeline.some((i) => (i.kind === 'thought' && i.isStreaming) || (i.kind === 'tool' && (i.toolCall?.status === 'running' || i.toolCall?.status === 'waiting_approval' || i.toolCall?.status === 'waiting_choice')))) ? (
-                                <ThinkingIndicator
-                                  model={msg.model || selectedModel}
-                                  reasoningTier={msg.reasoningTier || reasoningTier}
-                                />
-                              ) : null
-                            ) : (
-                              <>
-                                <FormattedMessage content={msg.content} isStreaming={isStreamingThis} />
+                                  ))}
+                                </div>
+                              );
+
+                              const hasLiveTimelineText =
+                                isActivelyStreamingMsg &&
+                                rawTimeline.some((i) => i.kind === 'text' && i.text && i.text.trim());
+                              const hasActiveTimelineStep = rawTimeline.some(
+                                (i) =>
+                                  (i.kind === 'thought' && i.isStreaming) ||
+                                  (i.kind === 'tool' &&
+                                    (i.toolCall?.status === 'running' ||
+                                      i.toolCall?.status === 'waiting_approval' ||
+                                      i.toolCall?.status === 'waiting_choice'))
+                              );
+
+                              return (
+                                <>
+                                  {isActivelyStreamingMsg ? (
+                                    rawTimeline.length > 0
+                                      ? renderTimelineItems(rawTimeline)
+                                      : rawToolCalls.length > 0
+                                      ? renderLegacyTools()
+                                      : null
+                                  ) : hasWorkItems ? (
+                                    <div className="ag-worked-section">
+                                      <button
+                                        type="button"
+                                        className={`ag-worked-toggle ${isWorkedExpanded ? 'is-expanded' : ''}`}
+                                        onClick={() =>
+                                          setExpandedWorkedMap((prev) => ({
+                                            ...prev,
+                                            [msg.id]: !prev[msg.id],
+                                          }))
+                                        }
+                                        aria-expanded={isWorkedExpanded}
+                                      >
+                                        <span>{formatWorkedDuration(msg)}</span>
+                                        <ChevronRight size={14} className="ag-worked-chevron" />
+                                      </button>
+                                      {isWorkedExpanded && (
+                                        <div className="ag-worked-body">
+                                          {workTimeline.length > 0
+                                            ? renderTimelineItems(workTimeline)
+                                            : rawToolCalls.length > 0
+                                            ? renderLegacyTools()
+                                            : null}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : null}
+
+                                  {finalAnswerContent === '' && !hasLiveTimelineText ? (
+                                    isActivelyStreamingMsg && !hasActiveTimelineStep ? (
+                                      <ThinkingIndicator
+                                        model={msg.model || selectedModel}
+                                        reasoningTier={msg.reasoningTier || reasoningTier}
+                                      />
+                                    ) : null
+                                  ) : (
+                                    <>
+                                      {!hasLiveTimelineText && finalAnswerContent && (
+                                        <FormattedMessage
+                                          content={finalAnswerContent}
+                                          isStreaming={isStreamingThis}
+                                        />
+                                      )}
                                 {msg.role === 'assistant' &&
                                   index === messages.length - 1 &&
                                   !isGenerating &&
@@ -4300,14 +4800,32 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                                       return null;
                                     })()
                                   )}
-                              </>
-                            )}
+                                    </>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         )}
                       </div>
 
+                      {/* Retry bar when the last message is a user prompt without a reply */}
+                      {msg.role === 'user' && isLast && !isGenerating && (
+                        <div className="message-actions-bar user-retry-bar">
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            onClick={() => handleSendMessage(msg.content)}
+                            title="Kirim ulang pertanyaan ini"
+                          >
+                            <RotateCcw size={12} />
+                            <span>Ulangi</span>
+                          </button>
+                        </div>
+                      )}
+
                       {/* Action Bar for AI Message */}
-                      {msg.role === 'assistant' && msg.content !== '' && (
+                      {msg.role === 'assistant' && (msg.content !== '' || msg.aborted) && (
                         <div className="message-actions-bar">
                           {msg.isVisionTask && (
                             <span
@@ -4318,34 +4836,36 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                               <span>Vision · {msg.model?.includes('::') ? msg.model.split('::')[1] : msg.model}</span>
                             </span>
                           )}
-                          <button
-                            type="button"
-                            className="msg-action-btn"
-                            onClick={() => handleCopyMessage(msg.id, msg.content)}
-                            title="Salin jawaban"
-                          >
-                            {copiedMsgId === msg.id ? (
-                              <>
-                                <Check size={12} />
-                                <span>Tersalin</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy size={12} />
-                                <span>Salin</span>
-                              </>
-                            )}
-                          </button>
+                          {msg.content !== '' && (
+                            <button
+                              type="button"
+                              className="msg-action-btn"
+                              onClick={() => handleCopyMessage(msg.id, msg.content)}
+                              title="Salin jawaban"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <Check size={12} />
+                                  <span>Tersalin</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={12} />
+                                  <span>Salin</span>
+                                </>
+                              )}
+                            </button>
+                          )}
 
                           {isLast && !isGenerating && (
                             <button
                               type="button"
                               className="msg-action-btn"
                               onClick={handleRegenerate}
-                              title="Buat ulang"
+                              title={msg.aborted ? 'Ulangi respon yang dihentikan' : 'Buat ulang'}
                             >
                               <RotateCcw size={12} />
-                              <span>Buat Ulang</span>
+                              <span>{msg.aborted ? 'Ulangi' : 'Buat Ulang'}</span>
                             </button>
                           )}
                         </div>
@@ -4450,13 +4970,33 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         />
             </div>
 
-            {isSideQuestionOpen && (
-              <SideQuestionPane
-                topics={btwTopics}
-                activeTopicId={activeBtwTopicId}
-                onSelectTopic={(id) => setActiveBtwTopicId(id)}
-                onNewTopic={() => setActiveBtwTopicId(null)}
-                onDeleteTopic={(id) => {
+            <WorkspaceSidePane
+              isOpen={isSideQuestionOpen}
+              width={btwPaneWidth}
+              onResizeWidth={handleBtwWidthChange}
+              onClose={() => setIsSideQuestionOpen(false)}
+              workspaceRoot={activeProjectPath}
+              requestedTab={rightPaneTabRequest.tab}
+              requestedTabNonce={rightPaneTabRequest.nonce}
+              subagentSwarms={subagentSwarms}
+              backgroundTasks={subagentSwarms
+                .flatMap((entry) => entry.swarm?.workers || [])
+                .slice(-8)
+                .map((w, idx) => ({
+                  id: w.id || `sub-${idx}`,
+                  label: w.id || w.name || 'Subagent',
+                  status: w.status || '',
+                }))}
+              onCopyText={(text) => {
+                navigator.clipboard?.writeText(text);
+                showToast('Disalin ke clipboard');
+              }}
+              btwProps={{
+                topics: btwTopics,
+                activeTopicId: activeBtwTopicId,
+                onSelectTopic: (id) => setActiveBtwTopicId(id),
+                onNewTopic: () => setActiveBtwTopicId(null),
+                onDeleteTopic: (id) => {
                   setBtwTopics((prev) => {
                     const next = prev.filter((t) => t.id !== id);
                     if (activeBtwTopicId === id) {
@@ -4464,19 +5004,23 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                     }
                     return next;
                   });
-                }}
-                onClose={() => setIsSideQuestionOpen(false)}
-                onSendQuestion={handleSendBtwQuestion}
-                onCancelQuestion={handleCancelBtw}
-                onInjectToMain={(answer) => {
+                },
+                onSendQuestion: handleSendBtwQuestion,
+                onCancelQuestion: handleCancelBtw,
+                onInjectToMain: (answer) => {
                   setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
                   setCurrentView('chat');
                   showToast('Jawaban disisipkan ke kotak input utama');
-                }}
-                isStreaming={isBtwStreaming}
-                streamingTopicId={streamingBtwTopicId}
-              />
-            )}
+                },
+                model: selectedModel,
+                reasoningTier,
+                onApproveTool: handleApproveTool,
+                onRejectTool: handleRejectTool,
+                onChooseOption: handleChooseOption,
+                isStreaming: isBtwStreaming,
+                streamingTopicId: streamingBtwTopicId,
+              }}
+            />
           </div>
         )}
         </Suspense>
