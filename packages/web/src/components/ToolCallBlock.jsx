@@ -157,6 +157,7 @@ function ToolCallBlock({
   onReject,
   onChooseOption,
   onOpenSubagents,
+  onOpenFile,
   isApproving = false,
 }) {
   const status = toolCall.status || 'running';
@@ -452,13 +453,22 @@ function ToolCallBlock({
     );
   }
 
+  const canOpenFile = isFileTool && Boolean(fullPath) && typeof onOpenFile === 'function';
+
   return (
     <div className={`ag-tool-item status-${status} ${isExpanded ? 'is-expanded' : ''}`}>
       {/* Antigravity Flat Single-Line Row */}
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
         className="ag-tool-row"
         onClick={handleToggle}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
         aria-expanded={isExpanded}
         title={fullPath || args.command || displayTarget}
       >
@@ -469,9 +479,35 @@ function ToolCallBlock({
         <FileTypeBadge filePath={fullPath} tool={toolName} />
 
         {displayTarget && (
-          <span className={`ag-tool-target ${isFileTool ? 'is-file' : ''}`}>
-            {displayTarget}
-          </span>
+          canOpenFile ? (
+            <button
+              type="button"
+              className="ag-tool-target is-file is-clickable"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(fullPath);
+              }}
+              title={`Buka ${fullPath}`}
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                margin: 0,
+                font: 'inherit',
+                color: 'inherit',
+                cursor: 'pointer',
+                textDecoration: 'underline',
+                textDecorationStyle: 'dotted',
+                textUnderlineOffset: '2px',
+              }}
+            >
+              {displayTarget}
+            </button>
+          ) : (
+            <span className={`ag-tool-target ${isFileTool ? 'is-file' : ''}`}>
+              {displayTarget}
+            </span>
+          )
         )}
 
         {lineRangeTag && (
@@ -516,7 +552,7 @@ function ToolCallBlock({
         <span className="ag-tool-row-chevron">
           {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </span>
-      </button>
+      </div>
 
       {todoItems.length > 0 && (
         <div className="ag-todo-inline">

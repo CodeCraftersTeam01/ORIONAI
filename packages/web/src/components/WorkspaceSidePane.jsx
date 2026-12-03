@@ -18,6 +18,8 @@ import {
   FolderOpen,
   Network,
   Loader2,
+  Send,
+  Square,
 } from 'lucide-react';
 import SideQuestionPane from './SideQuestionPane';
 
@@ -142,22 +144,30 @@ function TabIcon({ type }) {
   return <FolderOpen size={13} />;
 }
 
-export default function WorkspaceSidePane({
+function WorkspaceSidePane({
   isOpen = false,
   width = 520,
   onResizeWidth,
   onClose,
+  sessionId = '',
   workspaceRoot = '',
   requestedTab = null,
   requestedTabNonce = 0,
+  requestedFile = null,
+  requestedFileNonce = 0,
   subagentSwarms = [],
   backgroundTasks = [],
   btwProps = {},
   onCopyText,
+  onShowToast,
 }) {
   const [tabs, setTabs] = useState([]);
   const [activeTabId, setActiveTabId] = useState('launcher');
   const [expandedSubId, setExpandedSubId] = useState(null);
+  const [steerSubId, setSteerSubId] = useState(null);
+  const [steerInput, setSteerInput] = useState('');
+  const [subActionBusy, setSubActionBusy] = useState({});
+  const [subFeedback, setSubFeedback] = useState({});
   const [isResizing, setIsResizing] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const prevWidthRef = useRef(width);
@@ -208,6 +218,110 @@ export default function WorkspaceSidePane({
   const [showTermSidebar, setShowTermSidebar] = useState(true);
   const termEndRef = useRef(null);
   const termInputRef = useRef(null);
+  const termRunIdRef = useRef(null);
+  const termAbortRef = useRef(null);
+  const termActiveIdRef = useRef(null);
+
+  const stopRunningTerminal = useCallback((abortStream = false) => {
+    const runId = termRunIdRef.current;
+    if (runId) {
+      fetch('/api/workspace/terminal/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId }),
+      }).catch(() => {});
+    }
+    if (abortStream || !runId) {
+      termAbortRef.current?.abort();
+    }
+  }, []);
+
+  useEffect(() => () => stopRunningTerminal(true), [stopRunningTerminal]);
+
+  const handleSteerSubagent = useCallback(
+    async (agentId, rowId, e) => {
+      e?.preventDefault?.();
+      e?.stopPropagation?.();
+      const message = steerInput.trim();
+      if (!message || !agentId) return;
+      setSubActionBusy((prev) => ({ ...prev, [rowId]: 'steer' }));
+      try {
+        const res = await fetch('/api/agent/subagent/steer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: sessionId || undefined,
+            workspaceRoot: workspaceRoot || undefined,
+            agentId,
+            message,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.success === false) {
+          throw new Error(data.message || 'Gagal mengirim steer ke subagent');
+        }
+        setSteerInput('');
+        setSteerSubId(null);
+        setSubFeedback((prev) => ({ ...prev, [rowId]: 'Steer terkirim' }));
+        onShowToast?.(`Instruksi steer dikirim ke ${agentId}`);
+        setTimeout(() => {
+          setSubFeedback((prev) => {
+            if (!prev[rowId]) return prev;
+            const next = { ...prev };
+            delete next[rowId];
+            return next;
+          });
+        }, 2500);
+      } catch (err) {
+        onShowToast?.(err.message || 'Gagal mengirim steer');
+      } finally {
+        setSubActionBusy((prev) => {
+          const next = { ...prev };
+          delete next[rowId];
+          return next;
+        });
+      }
+    },
+    [steerInput, sessionId, workspaceRoot, onShowToast]
+  );
+
+  const handleCancelSubagent = useCallback(
+    async (agentId, rowId, e) => {
+      e?.stopPropagation?.();
+      if (!agentId) return;
+      setSubActionBusy((prev) => ({ ...prev, [rowId]: 'cancel' }));
+      try {
+        const res = await fetch('/api/agent/subagent/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: sessionId || undefined,
+            workspaceRoot: workspaceRoot || undefined,
+            agentId,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.success === false) {
+          throw new Error(data.message || 'Gagal menghentikan subagent');
+        }
+        if (steerSubId === rowId) {
+          setSteerSubId(null);
+          setSteerInput('');
+        }
+        setSubFeedback((prev) => ({ ...prev, [rowId]: 'Dihentikan' }));
+        onShowToast?.(`Subagent ${agentId} dihentikan`);
+      } catch (err) {
+        onShowToast?.(err.message || 'Gagal menghentikan subagent');
+      } finally {
+        setSubActionBusy((prev) => {
+          const next = { ...prev };
+          delete next[rowId];
+          return next;
+        });
+      }
+    },
+    [sessionId, workspaceRoot, steerSubId, onShowToast]
+  );
 
   const openOrFocusTab = useCallback((tab) => {
     setTabs((prev) => {
@@ -224,6 +338,12 @@ export default function WorkspaceSidePane({
         const idx = prev.findIndex((t) => t.id === tabId);
         const closed = idx >= 0 ? prev[idx] : null;
         if (closed?.type === 'terminal') {
+          if (termActiveIdRef.current === tabId || termRunIdRef.current) {
+            stopRunningTerminal(true);
+            termRunIdRef.current = null;
+            termAbortRef.current = null;
+            termActiveIdRef.current = null;
+          }
           setTerminals((curr) => ({
             ...curr,
             [tabId]: {
@@ -252,7 +372,7 @@ export default function WorkspaceSidePane({
         return next;
       });
     },
-    [activeTabId, workspaceRoot]
+    [activeTabId, workspaceRoot, stopRunningTerminal]
   );
 
   // Sync external tab requests (e.g. /btw sent from main chat -> open Side Question tab)
@@ -264,6 +384,9 @@ export default function WorkspaceSidePane({
       openOrFocusTab({ id: 'subagents', type: 'subagents', title: 'Subagents' });
     } else if (requestedTab === 'review') {
       openOrFocusTab({ id: 'review', type: 'review', title: 'Review' });
+    } else if (requestedTab === 'files') {
+      setFileQuery('');
+      setIsFileModalOpen(true);
     } else if (requestedTab === 'terminal') {
       openOrFocusTab({ id: 'term-1', type: 'terminal', title: 'zsh' });
     } else if (requestedTab === 'launcher') {
@@ -404,15 +527,31 @@ export default function WorkspaceSidePane({
     [workspaceRoot, openOrFocusTab]
   );
 
+  // Sync external file open requests (e.g. clicking a filename in ToolCallBlock)
+  useEffect(() => {
+    if (!requestedFileNonce || !requestedFile) return;
+    let relPath = String(requestedFile).trim();
+    if (!relPath) return;
+    if (workspaceRoot) {
+      const normRoot = String(workspaceRoot).replace(/[\\/]+$/, '');
+      if (normRoot && relPath.startsWith(normRoot)) {
+        const stripped = relPath.slice(normRoot.length).replace(/^[\\/]+/, '');
+        if (stripped) relPath = stripped;
+      }
+    }
+    openFileTab(relPath, getBasename(relPath));
+  }, [requestedFile, requestedFileNonce, workspaceRoot, openFileTab]);
+
   // Terminal command execution
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) || null, [tabs, activeTabId]);
   const activeTerminal = activeTab?.type === 'terminal' ? terminals[activeTab.id] : null;
+  const lastTermEntry = activeTerminal?.entries?.[activeTerminal.entries.length - 1];
 
   useEffect(() => {
     if (activeTab?.type === 'terminal') {
       termEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
     }
-  }, [activeTab?.type, activeTerminal?.entries?.length]);
+  }, [activeTab?.type, activeTerminal?.entries?.length, lastTermEntry?.stdout?.length, lastTermEntry?.stderr?.length]);
 
   const handleRunTerminalCommand = async (e) => {
     e.preventDefault();
@@ -450,53 +589,175 @@ export default function WorkspaceSidePane({
       },
     }));
 
+    const controller = new AbortController();
+    termAbortRef.current = controller;
+    termRunIdRef.current = null;
+    termActiveIdRef.current = termId;
+
+    const applyTerminalPatch = (patch) => {
+      setTerminals((prev) => {
+        const t = prev[termId];
+        if (!t) return prev;
+        return {
+          ...prev,
+          [termId]: {
+            ...t,
+            ...(typeof patch.running === 'boolean' ? { running: patch.running } : {}),
+            ...(patch.cwd ? { cwd: patch.cwd } : {}),
+            ...(patch.promptUser ? { promptUser: patch.promptUser } : {}),
+            ...(patch.promptHost ? { promptHost: patch.promptHost } : {}),
+            entries: t.entries.map((item) => {
+              if (item.id !== entryId) return item;
+              return {
+                ...item,
+                ...(typeof patch.pending === 'boolean' ? { pending: patch.pending } : {}),
+                ...(patch.stdoutChunk ? { stdout: item.stdout + patch.stdoutChunk } : {}),
+                ...(patch.stderrChunk ? { stderr: item.stderr + patch.stderrChunk } : {}),
+                ...(typeof patch.exitCode === 'number' ? { exitCode: patch.exitCode } : {}),
+              };
+            }),
+          },
+        };
+      });
+    };
+
+    const handleSseEvent = (eventName, rawData) => {
+      const trimmed = rawData.trim();
+      if (!trimmed || trimmed === '[DONE]') return;
+      let payload;
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.runId) {
+        termRunIdRef.current = payload.runId;
+      }
+      const kind = String(payload.type || eventName || '').toLowerCase();
+      const patch = {};
+      if (payload.cwd) patch.cwd = payload.cwd;
+      if (payload.promptUser) patch.promptUser = payload.promptUser;
+      if (payload.promptHost) patch.promptHost = payload.promptHost;
+
+      if (kind === 'stdout' || payload.stream === 'stdout') {
+        const chunk = payload.data ?? payload.chunk ?? payload.text ?? payload.stdout ?? '';
+        if (chunk) patch.stdoutChunk = String(chunk);
+      } else if (kind === 'stderr' || payload.stream === 'stderr') {
+        const chunk = payload.data ?? payload.chunk ?? payload.text ?? payload.stderr ?? '';
+        if (chunk) patch.stderrChunk = String(chunk);
+      } else {
+        if (typeof payload.stdout === 'string' && payload.stdout) patch.stdoutChunk = payload.stdout;
+        if (typeof payload.stderr === 'string' && payload.stderr) patch.stderrChunk = payload.stderr;
+      }
+
+      if (kind === 'error' || payload.error) {
+        const msg = payload.error || payload.message || 'Gagal menjalankan perintah.';
+        patch.stderrChunk = (patch.stderrChunk || '') + (patch.stderrChunk ? '\n' : '') + msg;
+        patch.exitCode = typeof payload.exitCode === 'number' ? payload.exitCode : 1;
+        patch.pending = false;
+        patch.running = false;
+      } else if (kind === 'done' || kind === 'exit' || kind === 'close' || kind === 'end' || kind === 'stopped') {
+        patch.exitCode = typeof payload.exitCode === 'number' ? payload.exitCode : typeof payload.code === 'number' ? payload.code : 0;
+        patch.pending = false;
+        patch.running = false;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        applyTerminalPatch(patch);
+      }
+    };
+
     try {
-      const res = await fetch('/api/workspace/terminal/exec', {
+      const res = await fetch('/api/workspace/terminal/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ root: workspaceRoot, cwd: current.cwd || workspaceRoot, command: cmd }),
+        signal: controller.signal,
       });
-      const data = await res.json();
-      setTerminals((prev) => {
-        const t = prev[termId];
-        if (!t) return prev;
-        return {
-          ...prev,
-          [termId]: {
-            ...t,
-            running: false,
-            cwd: data.cwd || t.cwd,
-            promptUser: data.promptUser || t.promptUser,
-            promptHost: data.promptHost || t.promptHost,
-            entries: t.entries.map((item) =>
-              item.id === entryId
-                ? {
-                    ...item,
-                    pending: false,
-                    stdout: data.stdout || '',
-                    stderr: data.stderr || (!res.ok ? data.message || 'Gagal menjalankan perintah.' : ''),
-                    exitCode: typeof data.exitCode === 'number' ? data.exitCode : res.ok ? 0 : 1,
-                  }
-                : item
-            ),
-          },
-        };
-      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok) {
+        let errMsg = 'Gagal menjalankan perintah.';
+        try {
+          const data = await res.json();
+          if (data?.message || data?.error) errMsg = data.message || data.error;
+        } catch {
+          // ignore parse error
+        }
+        applyTerminalPatch({ stderrChunk: errMsg, exitCode: 1, pending: false, running: false });
+        return;
+      }
+
+      if (!res.body || contentType.includes('application/json')) {
+        const data = await res.json();
+        applyTerminalPatch({
+          cwd: data.cwd,
+          promptUser: data.promptUser,
+          promptHost: data.promptHost,
+          stdoutChunk: data.stdout || '',
+          stderrChunk: data.stderr || '',
+          exitCode: typeof data.exitCode === 'number' ? data.exitCode : 0,
+          pending: false,
+          running: false,
+        });
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          if (!frame.trim()) continue;
+          let eventName = '';
+          const dataLines = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            handleSseEvent(eventName, dataLines.join('\n'));
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        let eventName = '';
+        const dataLines = [];
+        for (const line of buffer.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length > 0) {
+          handleSseEvent(eventName, dataLines.join('\n'));
+        }
+      }
     } catch (err) {
-      setTerminals((prev) => {
-        const t = prev[termId];
-        if (!t) return prev;
-        return {
-          ...prev,
-          [termId]: {
-            ...t,
-            running: false,
-            entries: t.entries.map((item) =>
-              item.id === entryId ? { ...item, pending: false, stderr: err.message, exitCode: 1 } : item
-            ),
-          },
-        };
-      });
+      if (err?.name !== 'AbortError') {
+        applyTerminalPatch({
+          stderrChunk: err?.message || 'Koneksi terminal terputus.',
+          exitCode: 1,
+          pending: false,
+          running: false,
+        });
+      }
+    } finally {
+      if (termAbortRef.current === controller) {
+        termAbortRef.current = null;
+        termRunIdRef.current = null;
+        termActiveIdRef.current = null;
+      }
+      applyTerminalPatch({ pending: false, running: false });
     }
   };
 
@@ -1061,6 +1322,16 @@ export default function WorkspaceSidePane({
                     {activeTerminal.cwd ? ` · ${getBasename(activeTerminal.cwd)}` : ''}
                   </span>
                   <div className="ag-ws-term-actions">
+                    {activeTerminal.running && (
+                      <button
+                        type="button"
+                        className="ag-ws-term-btn is-stop"
+                        onClick={() => stopRunningTerminal(false)}
+                        title="Hentikan perintah yang sedang berjalan"
+                      >
+                        Stop
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="ag-ws-term-btn"
@@ -1214,13 +1485,17 @@ export default function WorkspaceSidePane({
                     <div className="ag-ws-sub-list">
                       {workers.map((worker, idx) => {
                         const rowId = `${latestEntry.id}-${worker.id || idx}`;
+                        const agentId = worker.id || worker.name || `agent-${idx + 1}`;
                         const isOpenRow = expandedSubId === rowId;
-                        const isRun = worker.status === 'running';
+                        const isRun = worker.status === 'running' || worker.status === 'active';
                         const isDone = worker.status === 'completed';
                         const isErr = worker.status === 'failed' || worker.status === 'aborted';
                         const activity = getSubagentOneLine(worker);
                         const toolCount = Number(worker.toolCount) || (Array.isArray(worker.recentTools) ? worker.recentTools.length : 0);
                         const recentTools = Array.isArray(worker.recentTools) ? worker.recentTools : [];
+                        const isSteerOpen = steerSubId === rowId;
+                        const busyState = subActionBusy[rowId];
+                        const feedbackText = subFeedback[rowId];
 
                         return (
                           <div key={rowId} className={`ag-ws-sub-item ${isOpenRow ? 'is-open' : ''}`}>
@@ -1251,6 +1526,65 @@ export default function WorkspaceSidePane({
                                 <span className="ag-ws-sub-act">{activity.text || 'Menunggu...'}</span>
                               </div>
                             </button>
+
+                            {(isRun || feedbackText) && (
+                              <div className="ag-ws-sub-actions">
+                                {isRun && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className={`ag-ws-sub-action-btn ${isSteerOpen ? 'is-active' : ''}`}
+                                      disabled={Boolean(busyState)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSteerSubId((prev) => (prev === rowId ? null : rowId));
+                                        setSteerInput('');
+                                      }}
+                                    >
+                                      Steer
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ag-ws-sub-action-btn is-danger"
+                                      disabled={Boolean(busyState)}
+                                      onClick={(e) => handleCancelSubagent(agentId, rowId, e)}
+                                    >
+                                      <Square size={10} fill="currentColor" stroke="none" />
+                                      <span>{busyState === 'cancel' ? '...' : 'Stop'}</span>
+                                    </button>
+                                  </>
+                                )}
+                                {feedbackText && (
+                                  <span className="ag-ws-sub-feedback">{feedbackText}</span>
+                                )}
+                              </div>
+                            )}
+
+                            {isRun && isSteerOpen && (
+                              <form
+                                className="ag-ws-sub-steer-form"
+                                onSubmit={(e) => handleSteerSubagent(agentId, rowId, e)}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="text"
+                                  className="ag-ws-sub-steer-input"
+                                  placeholder={`Instruksi steer untuk ${agentId}...`}
+                                  value={steerInput}
+                                  onChange={(e) => setSteerInput(e.target.value)}
+                                  autoFocus
+                                />
+                                <button
+                                  type="submit"
+                                  className="ag-ws-sub-steer-send"
+                                  disabled={!steerInput.trim() || busyState === 'steer'}
+                                  title="Kirim instruksi steer"
+                                  aria-label="Kirim instruksi steer"
+                                >
+                                  <Send size={12} />
+                                </button>
+                              </form>
+                            )}
 
                             {isOpenRow && (
                               <div className="ag-ws-sub-detail">
@@ -1372,3 +1706,5 @@ export default function WorkspaceSidePane({
     </>
   );
 }
+
+export default React.memo(WorkspaceSidePane);

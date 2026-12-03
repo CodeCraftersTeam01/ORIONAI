@@ -50,8 +50,8 @@ packages/ai/test/.temp-images/
 *.db-wal
 
 # Project specific
-!.omp/
-.omp/plugins/
+!.orion-cli/
+.orion-cli/plugins/
 .pi_config/
 .opencode/
 .worktrees/

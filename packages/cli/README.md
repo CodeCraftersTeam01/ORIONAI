@@ -29,9 +29,9 @@ orion --restart
 orion --stop
 ```
 
-## Fitur Interaktif & Pintasan (Pi-Engine Style)
+## Fitur Interaktif & Pintasan (Orion AI Engine)
 
-Antarmuka terminal didesain responsif dan canggih mengikuti filosofi [Pi AI agent](https://github.com/earendil-works/pi):
+Antarmuka terminal didesain responsif dan canggih menggunakan **Orion AI Engine**:
 
 ### 1. Pintasan Cepat (Keyboard Shortcuts)
 - **`Ctrl+L`** — Buka pemilih model AI seketika tanpa perlu mengetik perintah.

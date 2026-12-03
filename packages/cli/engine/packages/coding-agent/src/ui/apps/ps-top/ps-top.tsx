@@ -188,7 +188,7 @@ function table(model: PsTopModel): JSXNode {
 		const hint: TspSpan[] = [
 			{
 				s: "muted",
-				t: model.board()?.daemon ? "The omp daemon runs nothing here. " : "The omp daemon is not running. ",
+				t: model.board()?.daemon ? "The Orion daemon runs nothing here. " : "The Orion daemon is not running. ",
 			},
 			{ s: "muted", t: all ? "Nothing runs anywhere." : "Show every scope with " },
 		];

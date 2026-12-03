@@ -1878,6 +1878,24 @@ export async function runCliEngineCommand({
     case 'commands':
       rpcPayload = { type: 'get_available_commands' };
       break;
+    case 'goal': {
+      const lower = trimmedArgs.toLowerCase();
+      if (!trimmedArgs || lower === 'status' || lower === 'get') {
+        rpcPayload = { type: 'goal', op: 'get' };
+      } else if (lower === 'pause') {
+        rpcPayload = { type: 'goal', op: 'pause' };
+      } else if (lower === 'resume') {
+        rpcPayload = { type: 'goal', op: 'resume' };
+      } else if (lower === 'drop' || lower === 'stop' || lower === 'cancel') {
+        rpcPayload = { type: 'goal', op: 'drop' };
+      } else {
+        rpcPayload = { type: 'goal', op: 'create', objective: trimmedArgs };
+      }
+      break;
+    }
+    case 'clear':
+      rpcPayload = { type: 'clear_context' };
+      break;
     default:
       throw new Error(`Perintah CLI /${cmd} belum didukung melalui RPC bridge.`);
   }
@@ -1905,9 +1923,175 @@ export async function runCliEngineCommand({
     message = 'Konteks percakapan berhasil dikompres.';
   } else if (cmd === 'fork') {
     message = 'Sesi berhasil digandakan (fork).';
+  } else if (cmd === 'clear') {
+    message = 'Konteks percakapan berhasil dibersihkan.';
+  } else if (cmd === 'goal') {
+    const op = rpcPayload.op;
+    if (op === 'create') message = `Goal dimulai: "${trimmedArgs}"`;
+    else if (op === 'pause') message = 'Goal dijeda.';
+    else if (op === 'resume') message = 'Goal dilanjutkan.';
+    else if (op === 'drop') message = 'Goal dibatalkan.';
+    else message = data?.objective ? `Goal aktif: ${data.objective} (${data.status || 'active'})` : 'Tidak ada goal aktif.';
   }
 
   return { success: true, command: cmd, data, message };
+}
+
+export async function steerCliEngineSession({
+  sessionId = 'default',
+  workspaceRoot,
+  message,
+  mode = 'steer',
+  orionApiKey = null,
+} = {}) {
+  const trimmed = typeof message === 'string' ? message.trim() : '';
+  if (!trimmed) throw new Error('Pesan steer/follow-up wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const type = mode === 'follow_up' ? 'follow_up' : 'steer';
+  const resp = await handle.writeCommand({ type, message: trimmed }, 10000);
+  return { success: true, mode: type, data: resp?.data || null };
+}
+
+export async function manageCliEngineQueue({
+  sessionId = 'default',
+  workspaceRoot,
+  action,
+  index = 0,
+  message = null,
+  queue = null,
+  orionApiKey = null,
+} = {}) {
+  if (action !== 'promote' && action !== 'remove') {
+    throw new Error('Action antrean harus "promote" atau "remove".');
+  }
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+
+  let targetMessage = typeof message === 'string' && message.length > 0 ? message : null;
+  let targetQueue = queue === 'steering' || queue === 'followUp' ? queue : null;
+
+  if (!targetMessage || (action === 'remove' && !targetQueue)) {
+    const stateResp = await handle.writeCommand({ type: 'get_state' }, 5000);
+    const qm = stateResp?.data?.queuedMessages || {};
+    const steering = Array.isArray(qm.steering) ? qm.steering : [];
+    const followUp = Array.isArray(qm.followUp) ? qm.followUp : [];
+    const idx = Number.isInteger(index) && index >= 0 ? index : 0;
+
+    if (action === 'promote') {
+      targetMessage = targetMessage || (targetQueue === 'steering' ? steering[idx] : followUp[idx]) || steering[idx] || null;
+    } else if (targetMessage) {
+      targetQueue = steering.includes(targetMessage) ? 'steering' : 'followUp';
+    } else if (targetQueue === 'steering') {
+      targetMessage = steering[idx] ?? null;
+    } else if (targetQueue === 'followUp') {
+      targetMessage = followUp[idx] ?? null;
+    } else if (idx < steering.length) {
+      targetQueue = 'steering';
+      targetMessage = steering[idx];
+    } else if (idx - steering.length < followUp.length) {
+      targetQueue = 'followUp';
+      targetMessage = followUp[idx - steering.length];
+    }
+  }
+
+  if (typeof targetMessage !== 'string') {
+    throw new Error('Pesan antrean tidak ditemukan pada indeks tersebut.');
+  }
+
+  const rpcPayload = action === 'promote'
+    ? { type: 'promote_queued_message', message: targetMessage }
+    : { type: 'remove_queued_message', message: targetMessage, queue: targetQueue || 'followUp' };
+
+  const resp = await handle.writeCommand(rpcPayload, 10000);
+  return { success: true, action, data: resp?.data || null };
+}
+
+export async function getCliEngineState({
+  sessionId = 'default',
+  workspaceRoot,
+} = {}) {
+  const available = isCliEngineAvailable();
+  if (!available) {
+    return { available: false, active: false, state: null };
+  }
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const resumeFile = findCliSessionFile(sessionId);
+  const handle = findExistingHandle(sessionId, effectiveRoot, resumeFile);
+
+  if (!handle || handle.closed || !handle.child || handle.child.killed || handle.child.exitCode !== null) {
+    return { available: true, active: false, state: null };
+  }
+
+  const [stateRes, statsRes] = await Promise.allSettled([
+    handle.writeCommand({ type: 'get_state' }, 5000),
+    handle.writeCommand({ type: 'get_session_stats' }, 5000),
+  ]);
+
+  const s = stateRes.status === 'fulfilled' ? stateRes.value?.data || null : null;
+  const stats = statsRes.status === 'fulfilled' ? statsRes.value?.data || null : null;
+
+  const ctx = s?.contextUsage || {};
+  const contextTokens = typeof ctx.tokens === 'number' ? ctx.tokens : null;
+  const contextWindow = typeof ctx.contextWindow === 'number' ? ctx.contextWindow : null;
+  const contextPercent = typeof ctx.percent === 'number'
+    ? ctx.percent
+    : (contextTokens !== null && contextWindow > 0 ? Math.round((contextTokens / contextWindow) * 1000) / 10 : null);
+
+  const tokens = stats?.tokens || {};
+  const totalTokens = typeof tokens.total === 'number'
+    ? tokens.total
+    : (typeof tokens.input === 'number' || typeof tokens.output === 'number'
+      ? (tokens.input || 0) + (tokens.output || 0)
+      : null);
+  const cost = typeof stats?.cost === 'number' ? stats.cost : null;
+
+  return {
+    available: true,
+    active: true,
+    state: {
+      isStreaming: Boolean(s?.isStreaming || handle.activeTurn),
+      thinkingLevel: s?.thinkingLevel ?? handle.lastThinkingLevel ?? null,
+      contextTokens,
+      contextWindow,
+      contextPercent,
+      totalTokens,
+      cost,
+      queuedMessages: s?.queuedMessages || { steering: [], followUp: [] },
+      goal: s?.goal ?? null,
+    },
+  };
+}
+
+export async function steerCliSubagent({
+  sessionId = 'default',
+  workspaceRoot,
+  agentId,
+  message,
+  orionApiKey = null,
+} = {}) {
+  const subagentId = typeof agentId === 'string' ? agentId.trim() : '';
+  const trimmed = typeof message === 'string' ? message.trim() : '';
+  if (!subagentId) throw new Error('agentId wajib diisi.');
+  if (!trimmed) throw new Error('message wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const resp = await handle.writeCommand({ type: 'steer_subagent', subagentId, message: trimmed }, 10000);
+  return { success: true, data: resp?.data || null };
+}
+
+export async function cancelCliSubagent({
+  sessionId = 'default',
+  workspaceRoot,
+  agentId,
+  orionApiKey = null,
+} = {}) {
+  const subagentId = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!subagentId) throw new Error('agentId wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const resp = await handle.writeCommand({ type: 'cancel_subagent', subagentId }, 10000);
+  return { success: true, data: resp?.data || null };
 }
 
 export async function probeCliEngineRpc(workspaceRoot = process.cwd()) {

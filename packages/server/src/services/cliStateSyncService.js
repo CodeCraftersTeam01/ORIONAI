@@ -206,6 +206,14 @@ export function getCliLoggedInProviders() {
   return results;
 }
 
+const parsedSessionCache = new Map();
+const MAX_TOOL_RESULT_CHARS = 12000;
+
+function capToolText(str) {
+  if (typeof str !== 'string' || str.length <= MAX_TOOL_RESULT_CHARS) return str;
+  return `${str.slice(0, MAX_TOOL_RESULT_CHARS)}\n... [truncated]`;
+}
+
 function collectJsonlFiles(dir, out = [], depth = 0) {
   if (!fs.existsSync(dir)) return out;
   let entries = [];
@@ -226,14 +234,19 @@ function collectJsonlFiles(dir, out = [], depth = 0) {
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       try {
         const stat = fs.statSync(full);
-        out.push({ filePath: full, mtimeMs: stat.mtimeMs });
+        out.push({ filePath: full, mtimeMs: stat.mtimeMs, size: stat.size });
       } catch {}
     }
   }
   return out;
 }
 
-function parseCliSessionFile(filePath, mtimeMs) {
+function parseCliSessionFile(filePath, mtimeMs, size) {
+  const cached = parsedSessionCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.session;
+  }
+
   let raw = '';
   try {
     raw = fs.readFileSync(filePath, 'utf8');
@@ -283,6 +296,7 @@ function parseCliSessionFile(filePath, mtimeMs) {
               .map((b) => b.text)
               .join('\n');
           }
+          resultText = capToolText(resultText);
           const isErr = Boolean(msg.isError);
           const matchTc = tcId ? lastMsg.toolCalls.find((t) => t.id === tcId) : lastMsg.toolCalls[lastMsg.toolCalls.length - 1];
           if (matchTc) {
@@ -408,7 +422,10 @@ function parseCliSessionFile(filePath, mtimeMs) {
     }
   }
 
-  if (messages.length === 0) return null;
+  if (messages.length === 0) {
+    parsedSessionCache.set(filePath, { mtimeMs, size, session: null });
+    return null;
+  }
 
   const fallbackId = path.basename(filePath, '.jsonl').split('_').pop();
   const sessionId = headerId || fallbackId;
@@ -416,7 +433,7 @@ function parseCliSessionFile(filePath, mtimeMs) {
   const strippedExplicit = explicitTitle.replace(/^[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]+\s*/u, '').trim();
   const cleanTitle = strippedExplicit || firstUser.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 36) || 'Sesi Orion CLI';
 
-  return {
+  const session = {
     id: `cli-${sessionId}`,
     cliSessionId: sessionId,
     cliSessionFile: filePath,
@@ -429,6 +446,8 @@ function parseCliSessionFile(filePath, mtimeMs) {
     projectName: cwd ? path.basename(cwd) : null,
     messages,
   };
+  parsedSessionCache.set(filePath, { mtimeMs, size, session });
+  return session;
 }
 
 /**
@@ -436,10 +455,16 @@ function parseCliSessionFile(filePath, mtimeMs) {
  */
 export function getCliSessions(limit = 40) {
   const files = collectJsonlFiles(CLI_SESSIONS_DIR);
+  const activePaths = new Set(files.map((f) => f.filePath));
+  for (const cachedPath of parsedSessionCache.keys()) {
+    if (!activePaths.has(cachedPath)) {
+      parsedSessionCache.delete(cachedPath);
+    }
+  }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const parsed = [];
   for (const f of files.slice(0, Math.max(limit * 3, 120))) {
-    const sess = parseCliSessionFile(f.filePath, f.mtimeMs);
+    const sess = parseCliSessionFile(f.filePath, f.mtimeMs, f.size);
     if (sess) parsed.push(sess);
   }
   const supersededIds = new Set(parsed.map((s) => s.continuationOf).filter(Boolean));

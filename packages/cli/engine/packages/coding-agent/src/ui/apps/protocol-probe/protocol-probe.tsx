@@ -20,7 +20,7 @@ import { openableImage } from "../../transcript/messages/image";
 /** Cells of the truecolor sweep in the styling sample. */
 export const TRUECOLOR_CELLS = 32;
 
-const REPO_URL = "https://github.com/can1357/oh-my-pi";
+const REPO_URL = "https://github.com/CodeCraftersTeam01/ORIONAI";
 const SIZED_SAMPLE = "Aa Bb 123";
 
 /** What the terminal supports, as the driver probed it. */
@@ -103,7 +103,7 @@ export function ProtocolProbe(props: ProtocolProbeProps): JSXNode {
 					{ t: " — " },
 					support(caps.hyperlinks),
 					{ t: "\n  " },
-					{ t: "omp repo", href: REPO_URL },
+					{ t: "Orion repo", href: REPO_URL },
 				]}
 			/>
 			<spacer size="sm" />

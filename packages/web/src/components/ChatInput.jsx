@@ -212,8 +212,11 @@ export default function ChatInput({
   onChoosePromptOption,
   queuedMessages = [],
   onSendQueuedNow,
+  onPromoteQueued,
   onEditQueued,
   onRemoveQueued,
+  onSteer,
+  onQueueMessage,
 }) {
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -413,6 +416,19 @@ export default function ChatInput({
       }
     }
 
+    if (isGenerating && e.key === 'Enter' && e.altKey) {
+      e.preventDefault();
+      if ((input.trim() || attachments.length > 0 || activeSkill) && !isProcessingFiles) {
+        setIsSlashDismissed(true);
+        if (typeof onQueueMessage === 'function') {
+          onQueueMessage();
+        } else {
+          onSend();
+        }
+      }
+      return;
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       const trimmed = input.trim();
       const parts = trimmed.split(/\s+/);
@@ -437,7 +453,13 @@ export default function ChatInput({
       e.preventDefault();
       if ((input.trim() || attachments.length > 0 || activeSkill) && !isProcessingFiles) {
         setIsSlashDismissed(true);
-        onSend();
+        if (isGenerating && trimmed && attachments.length === 0 && !activeSkill && typeof onSteer === 'function') {
+          onSteer();
+        } else if (isGenerating && typeof onQueueMessage === 'function') {
+          onQueueMessage();
+        } else {
+          onSend();
+        }
       }
     }
   };
@@ -583,12 +605,12 @@ export default function ChatInput({
 
           {isQueueExpanded && (
             <div className="ag-queue-list">
-              {queuedMessages.map((item) => {
+              {queuedMessages.map((item, idx) => {
                 const label =
                   item.text ||
                   (item.skill ? `/${item.skill.name || item.skill.label}` : 'Lampiran berkas');
                 return (
-                  <div key={item.id} className="ag-queue-item">
+                  <div key={item.id || `q-idx-${idx}`} className="ag-queue-item">
                     <div className="ag-queue-text-wrap">
                       <span className="ag-queue-text" title={label}>{label}</span>
                       {item.attachments?.length > 0 && (
@@ -599,35 +621,49 @@ export default function ChatInput({
                       )}
                     </div>
                     <div className="ag-queue-actions">
-                      <button
-                        type="button"
-                        className="ag-queue-btn"
-                        onClick={() => onSendQueuedNow?.(item.id)}
-                        title="Kirim sekarang (hentikan respons saat ini)"
-                        aria-label="Kirim pesan ini sekarang"
-                      >
-                        <ArrowRight size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="ag-queue-btn"
-                        onClick={() => {
-                          onEditQueued?.(item.id);
-                          setTimeout(() => textareaRef.current?.focus(), 10);
-                        }}
-                        title="Edit pesan di input"
-                        aria-label="Edit pesan antrean"
-                      >
-                        <Pencil size={12} />
-                      </button>
+                      {typeof onPromoteQueued === 'function' ? (
+                        <button
+                          type="button"
+                          className="ag-queue-btn"
+                          onClick={() => onPromoteQueued(item, idx)}
+                          title="Promosikan ke atas antrean"
+                          aria-label="Promosikan pesan antrean"
+                        >
+                          <ArrowUp size={13} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ag-queue-btn"
+                          onClick={() => onSendQueuedNow?.(item.id)}
+                          title="Kirim sekarang (hentikan respons saat ini)"
+                          aria-label="Kirim pesan ini sekarang"
+                        >
+                          <ArrowRight size={13} />
+                        </button>
+                      )}
+                      {!item.fromServer && typeof onEditQueued === 'function' && (
+                        <button
+                          type="button"
+                          className="ag-queue-btn"
+                          onClick={() => {
+                            onEditQueued?.(item.id);
+                            setTimeout(() => textareaRef.current?.focus(), 10);
+                          }}
+                          title="Edit pesan di input"
+                          aria-label="Edit pesan antrean"
+                        >
+                          <Pencil size={12} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ag-queue-btn is-danger"
-                        onClick={() => onRemoveQueued?.(item.id)}
+                        onClick={() => onRemoveQueued?.(item.id, idx, item)}
                         title="Hapus dari antrean"
                         aria-label="Hapus pesan antrean"
                       >
-                        <Trash2 size={12} />
+                        <X size={13} />
                       </button>
                     </div>
                   </div>
@@ -838,7 +874,7 @@ export default function ChatInput({
               className="chat-textarea"
               placeholder={
                 isGenerating
-                  ? 'Ketik pesan berikutnya untuk antrean...'
+                  ? 'Arahkan agen (Enter) atau antrekan pesan (Shift+Alt+Enter)...'
                   : activeSkill
                   ? `Ketik instruksi untuk keahlian ${activeSkill.name || activeSkill.label}...`
                   : attachments.length > 0
@@ -873,21 +909,39 @@ export default function ChatInput({
             />
           )}
 
-          {/* Send, Queue, or Stop Button */}
+          {/* Send, Steer/Queue, or Stop Button */}
           {isGenerating ? (
             <div className="chat-action-btn-group">
+              {canQueue && input.trim().length > 0 && typeof onSteer === 'function' && (
+                <button
+                  type="button"
+                  className="btn-inline-steer"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSteer();
+                  }}
+                  title="Arahkan agen sekarang (Enter)"
+                  aria-label="Steer agen"
+                >
+                  Steer
+                </button>
+              )}
               {canQueue && (
                 <button
                   type="button"
-                  className="btn-queue-message"
+                  className="btn-inline-queue"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onSend();
+                    if (typeof onQueueMessage === 'function') {
+                      onQueueMessage();
+                    } else {
+                      onSend();
+                    }
                   }}
-                  title="Simpan ke antrean (Enter)"
-                  aria-label="Simpan pesan ke antrean"
+                  title="Masukkan ke antrean (Shift+Alt+Enter)"
+                  aria-label="Antrekan pesan"
                 >
-                  <ArrowUp size={15} />
+                  Antrekan
                 </button>
               )}
               <button

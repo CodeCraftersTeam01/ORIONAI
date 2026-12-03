@@ -283,7 +283,7 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
  */
 export async function runModelsCommand({ action, pattern, flags }: ModelsCommandArgs): Promise<void> {
 	if (action === "find" && !pattern?.trim()) {
-		process.stderr.write("`omp models find` requires a search substring, e.g. `omp models find minimax`\n");
+		process.stderr.write("`orion models find` requires a search substring, e.g. `orion models find minimax`\n");
 		process.exitCode = 1;
 		return;
 	}

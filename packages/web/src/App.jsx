@@ -41,11 +41,49 @@ import {
   Search,
   Clock,
   PanelRight,
+  FileDiff,
+  MessageSquarePlus,
+  Zap,
+  GitFork,
+  ArrowRightLeft,
+  Minimize2,
+  Target,
+  Pause,
+  Play,
 } from 'lucide-react';
 import AuroraBackground from './components/AuroraBackground';
 import OrionLogo from './components/OrionLogo';
 import LoginPage from './components/LoginPage';
 import WorkspaceSidePane from './components/WorkspaceSidePane';
+import ErrorBoundary from './components/ErrorBoundary';
+import MaxPixelWaveOverlay from './components/MaxPixelWaveOverlay';
+
+function persistSessionsLightweight(sessionsList) {
+  if (!Array.isArray(sessionsList)) return;
+  try {
+    const compact = sessionsList.slice(0, 15).map((s) => ({
+      id: s.id,
+      title: s.title,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      projectPath: s.projectPath || null,
+      projectName: s.projectName || null,
+      source: s.source,
+      messages: (s.messages || []).slice(-20).map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: typeof m.content === 'string' ? m.content.slice(0, 4000) : '',
+        timestamp: m.timestamp,
+        model: m.model,
+        aborted: m.aborted,
+        workDurationMs: m.workDurationMs,
+      })),
+    }));
+    localStorage.setItem('orion_chat_sessions', JSON.stringify(compact));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 function GithubIcon({ size = 15, className = '' }) {
   return (
@@ -517,11 +555,19 @@ export default function App() {
   const [attachments, setAttachments] = useState([]);
   const [previewImage, setPreviewImage] = useState(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef(isGenerating);
+  isGeneratingRef.current = isGenerating;
   const [queuedMessages, setQueuedMessages] = useState([]);
+  const [agentState, setAgentState] = useState(null);
+  const [isEngineMenuOpen, setIsEngineMenuOpen] = useState(false);
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [goalInput, setGoalInput] = useState('');
+  const engineMenuRef = useRef(null);
   const skipAutoQueueRef = useRef(false);
   const forceDispatchNextRef = useRef(null);
   const [isSideQuestionOpen, setIsSideQuestionOpen] = useState(false);
   const [rightPaneTabRequest, setRightPaneTabRequest] = useState({ tab: null, nonce: 0 });
+  const [rightPaneFileRequest, setRightPaneFileRequest] = useState({ file: null, nonce: 0 });
   const [btwPaneWidth, setBtwPaneWidth] = useState(() => {
     try {
       const saved = parseInt(localStorage.getItem('orion_btw_pane_width') || '', 10);
@@ -827,6 +873,19 @@ export default function App() {
     }
     return 'medium';
   });
+  const [maxWaveNonce, setMaxWaveNonce] = useState(0);
+  const [isMaxImpact, setIsMaxImpact] = useState(false);
+  const prevReasoningTierRef = useRef(reasoningTier);
+  useEffect(() => {
+    if (reasoningTier === 'max' && prevReasoningTierRef.current !== 'max') {
+      setMaxWaveNonce((n) => n + 1);
+      setIsMaxImpact(true);
+      const t = setTimeout(() => setIsMaxImpact(false), 380);
+      prevReasoningTierRef.current = reasoningTier;
+      return () => clearTimeout(t);
+    }
+    prevReasoningTierRef.current = reasoningTier;
+  }, [reasoningTier]);
 
   // Current View: 'dashboard' (Clean Home with Logo & Greeting) | 'chat' (Full Chat Area) | 'updates'
   const [currentView, setCurrentView] = useState(() => {
@@ -1350,9 +1409,7 @@ export default function App() {
           ...prev,
         ];
       }
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(currentFinalSessions));
-      } catch {}
+      persistSessionsLightweight(currentFinalSessions);
       return currentFinalSessions;
     });
 
@@ -1379,9 +1436,7 @@ export default function App() {
           }
           return s;
         });
-        try {
-          localStorage.setItem('orion_chat_sessions', JSON.stringify(next));
-        } catch {}
+        persistSessionsLightweight(next);
         syncSessionsToServer(next);
         return next;
       });
@@ -2301,11 +2356,69 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
   // Bidirectional session synchronization with server & CLI (~/.orion/sessions.json)
   const lastServerUpdatedAtRef = useRef(0);
   const isSyncingSessionsRef = useRef(false);
+  const hydratingSessionIdsRef = useRef(new Set());
 
-  const fetchServerSessions = useCallback(async (isInitial = false) => {
-    if (isGenerating) return;
+  const hydrateSessionMessages = useCallback(async (sessionId, force = false) => {
+    if (!sessionId || isGeneratingRef.current) return;
+    if (!force && hydratingSessionIdsRef.current.has(sessionId)) return;
+    hydratingSessionIdsRef.current.add(sessionId);
     try {
-      const res = await fetch('/api/chat/sessions');
+      const res = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success || !data.session) return;
+      const srv = data.session;
+      const srvMsgs = Array.isArray(srv.messages) ? srv.messages : [];
+
+      setSessions((prevSessions) => {
+        let found = false;
+        const next = prevSessions.map((local) => {
+          if (local.id !== srv.id) return local;
+          found = true;
+          const localMsgs = Array.isArray(local.messages) ? local.messages : [];
+          const lastLocal = localMsgs[localMsgs.length - 1];
+          if (!force && (localMsgs.length > srvMsgs.length || (lastLocal && (lastLocal.aborted || lastLocal.isError)))) {
+            return {
+              ...local,
+              ...srv,
+              title: local.title || srv.title,
+              messages: localMsgs,
+              messageCount: Math.max(Number(srv.messageCount || 0), localMsgs.length),
+              _messagesLoaded: true,
+            };
+          }
+          const withMeta = srvMsgs.map((sm, idx) => {
+            const lm = localMsgs[idx];
+            if (lm && lm.role === sm.role && lm.workDurationMs && !sm.workDurationMs) {
+              return { ...sm, workDurationMs: lm.workDurationMs };
+            }
+            return sm;
+          });
+          return {
+            ...local,
+            ...srv,
+            messages: withMeta,
+            messageCount: withMeta.length,
+            _messagesLoaded: true,
+          };
+        });
+        if (!found) {
+          next.unshift({ ...srv, messages: srvMsgs, messageCount: srvMsgs.length, _messagesLoaded: true });
+        }
+        persistSessionsLightweight(next);
+        return next;
+      });
+    } catch {
+      // ignore network error
+    } finally {
+      hydratingSessionIdsRef.current.delete(sessionId);
+    }
+  }, []);
+
+  const fetchServerSessions = useCallback(async (isInitial = false, forceRefresh = false) => {
+    if (isGeneratingRef.current) return;
+    try {
+      const res = await fetch('/api/chat/sessions?summary=1');
       if (!res.ok) return;
       const data = await res.json();
       if (!data.success) return;
@@ -2337,51 +2450,89 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
         if (serverSessions.length > 0) {
           lastServerUpdatedAtRef.current = serverUpdated;
-          let localSessions = [];
-          try {
-            const saved = localStorage.getItem('orion_chat_sessions');
-            if (saved) localSessions = JSON.parse(saved) || [];
-          } catch {}
           const localMap = new Map((localSessions || []).map((s) => [s.id, s]));
           const safeMerged = serverSessions.map((srv) => {
             const loc = localMap.get(srv.id);
-            if (loc && (loc.messages || []).length > (srv.messages || []).length) {
-              return { ...srv, messages: loc.messages, title: loc.title || srv.title };
+            const hasSrvMessages = Array.isArray(srv.messages);
+            const srvMsgs = hasSrvMessages ? srv.messages : [];
+            const locMsgs = Array.isArray(loc?.messages) ? loc.messages : [];
+            const expectedCount = typeof srv.messageCount === 'number' ? srv.messageCount : srvMsgs.length;
+
+            if (hasSrvMessages && srvMsgs.length > 0) {
+              if (locMsgs.length > srvMsgs.length) {
+                return { ...srv, messages: locMsgs, title: loc.title || srv.title, _messagesLoaded: true };
+              }
+              return { ...srv, messages: srvMsgs, _messagesLoaded: true };
             }
-            return srv;
+
+            return {
+              ...srv,
+              projectPath: srv.projectPath || srv.workspaceRoot || loc?.projectPath || null,
+              messages: locMsgs,
+              messageCount: expectedCount,
+              _messagesLoaded: expectedCount === 0,
+            };
           });
           setSessions(safeMerged);
+          const targetActiveId = serverActiveId || activeSessionId || safeMerged[0]?.id;
           if (serverActiveId) {
             setActiveSessionId(serverActiveId);
           }
-          try {
-            localStorage.setItem('orion_chat_sessions', JSON.stringify(safeMerged));
-          } catch {}
+          persistSessionsLightweight(safeMerged);
+          if (targetActiveId) {
+            hydrateSessionMessages(targetActiveId, true);
+          }
         }
         return;
       }
 
-      // Subsequent syncs (focus / visibility / poll):
-      // Only apply if server has newer data, and NEVER wipe local sessions that have more messages!
-      const hasNewerData = serverUpdated > lastServerUpdatedAtRef.current;
-      if (hasNewerData && !isGenerating && !isSyncingSessionsRef.current) {
-        lastServerUpdatedAtRef.current = serverUpdated;
+      // Subsequent syncs (SSE / focus / visibility / fallback poll):
+      // Update lightweight summary metadata while preserving already-loaded messages in memory.
+      const hasNewerData = forceRefresh || serverUpdated > lastServerUpdatedAtRef.current;
+      if (hasNewerData && !isGeneratingRef.current && !isSyncingSessionsRef.current) {
+        if (serverUpdated) lastServerUpdatedAtRef.current = serverUpdated;
         setSessions((prevSessions) => {
           const prevMap = new Map((prevSessions || []).map((s) => [s.id, s]));
           const merged = serverSessions.map((srv) => {
             const local = prevMap.get(srv.id);
-            if (!local) return srv;
-            const localMsgs = local.messages || [];
-            const srvMsgs = srv.messages || [];
+            const hasSrvMessages = Array.isArray(srv.messages);
+            const srvMsgs = hasSrvMessages ? srv.messages : [];
+            const expectedCount = typeof srv.messageCount === 'number' ? srv.messageCount : srvMsgs.length;
+
+            if (!local) {
+              return {
+                ...srv,
+                projectPath: srv.projectPath || srv.workspaceRoot || null,
+                messages: srvMsgs,
+                messageCount: expectedCount,
+                _messagesLoaded: hasSrvMessages || expectedCount === 0,
+              };
+            }
+
+            const localMsgs = Array.isArray(local.messages) ? local.messages : [];
+            if (!hasSrvMessages) {
+              const needsHydration = expectedCount > localMsgs.length;
+              return {
+                ...local,
+                ...srv,
+                projectPath: srv.projectPath || srv.workspaceRoot || local.projectPath || null,
+                title: srv.title || local.title,
+                messages: localMsgs,
+                messageCount: Math.max(expectedCount, localMsgs.length),
+                _messagesLoaded: needsHydration ? false : local._messagesLoaded !== false,
+              };
+            }
+
             const lastLocal = localMsgs[localMsgs.length - 1];
             if (localMsgs.length > srvMsgs.length || (lastLocal && (lastLocal.aborted || lastLocal.isError))) {
               return {
+                ...local,
                 ...srv,
                 title: local.title || srv.title,
                 messages: localMsgs,
+                _messagesLoaded: true,
               };
             }
-            // Preserve local workDurationMs metadata on matching messages
             if (srvMsgs.length === localMsgs.length) {
               const withMeta = srvMsgs.map((sm, idx) => {
                 const lm = localMsgs[idx];
@@ -2390,18 +2541,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 }
                 return sm;
               });
-              return { ...srv, messages: withMeta };
+              return { ...local, ...srv, messages: withMeta, _messagesLoaded: true };
             }
-            return srv;
+            return { ...local, ...srv, messages: srvMsgs, _messagesLoaded: true };
           });
           for (const local of prevSessions) {
             if (!merged.some((s) => s.id === local.id)) {
               merged.push(local);
             }
           }
-          try {
-            localStorage.setItem('orion_chat_sessions', JSON.stringify(merged));
-          } catch {}
+          persistSessionsLightweight(merged);
           return merged;
         });
 
@@ -2429,6 +2578,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               projectPath: urlCwdParam || null,
               createdAt: new Date().toISOString(),
               messages: [],
+              _messagesLoaded: true,
               source: 'cli',
             };
             return [freshSession, ...prev];
@@ -2454,22 +2604,31 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     } catch {
       // offline / network error
     }
-  }, [isGenerating, activeSessionId]);
+  }, [activeSessionId, hydrateSessionMessages]);
 
-  // Debounce localStorage persistence and sync to ~/.orion/sessions.json
+  // Lazy-load active session messages whenever switching to an unhydrated session
+  useEffect(() => {
+    if (!activeSessionId || isGeneratingRef.current) return;
+    const target = (sessionsRef.current || []).find((s) => s.id === activeSessionId);
+    if (!target || target._messagesLoaded === false) {
+      hydrateSessionMessages(activeSessionId, false);
+    }
+  }, [activeSessionId, hydrateSessionMessages]);
+
+  // Debounce localStorage persistence and sync hydrated sessions to ~/.orion/sessions.json
   useEffect(() => {
     if (isGenerating || sessions.length === 0) return;
     const timeoutId = setTimeout(async () => {
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(sessions));
-      } catch {}
+      persistSessionsLightweight(sessions);
+      const hydratedSessions = sessions.filter((s) => s._messagesLoaded !== false);
+      if (hydratedSessions.length === 0) return;
 
       try {
         isSyncingSessionsRef.current = true;
         const res = await fetch('/api/chat/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessions, activeSessionId }),
+          body: JSON.stringify({ sessions: hydratedSessions, activeSessionId }),
         });
         if (res.ok) {
           const data = await res.json();
@@ -2484,7 +2643,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     return () => clearTimeout(timeoutId);
   }, [sessions, activeSessionId, isGenerating]);
 
-  // Listen for window focus, visibilitychange, and gentle poll to catch CLI messages
+  // Real-time SSE sync (/api/chat/events) + focus/visibility + 30s fallback poll
   useEffect(() => {
     fetchServerSessions(true);
 
@@ -2498,18 +2657,43 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
+    let es = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/chat/events');
+        const handleSseUpdate = (raw) => {
+          try {
+            const payload = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (payload && payload.type && payload.type !== 'sessions_updated') return;
+          } catch {
+            // allow plain ping/event payloads
+          }
+          fetchServerSessions(false, true);
+          const currentId = activeSessionIdRef.current;
+          if (currentId && !isGeneratingRef.current) {
+            hydrateSessionMessages(currentId, true);
+          }
+        };
+        es.onmessage = (ev) => handleSseUpdate(ev.data);
+        es.addEventListener('sessions_updated', (ev) => handleSseUpdate(ev.data));
+      } catch {
+        // EventSource unavailable
+      }
+    }
+
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible') {
         fetchServerSessions(false);
       }
-    }, 10000);
+    }, 30000);
 
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       clearInterval(intervalId);
+      if (es) es.close();
     };
-  }, [fetchServerSessions]);
+  }, [fetchServerSessions, hydrateSessionMessages]);
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
@@ -2563,6 +2747,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     setRightPaneTabRequest((prev) => ({ tab: 'subagents', nonce: prev.nonce + 1 }));
   }, [handleBtwWidthChange]);
 
+  const handleOpenFileInPane = useCallback((filePath) => {
+    if (!filePath || typeof filePath !== 'string') return;
+    setIsSideQuestionOpen(true);
+    setRightPaneFileRequest((prev) => ({ file: filePath, nonce: prev.nonce + 1 }));
+  }, []);
+
   const subagentSwarms = useMemo(() => {
     if (currentView !== 'chat') return [];
     const list = [];
@@ -2590,6 +2780,54 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }
     return list;
   }, [messages, currentView]);
+
+  const handleCopyToClipboard = useCallback((text) => {
+    navigator.clipboard?.writeText(text);
+    showToast('Disalin ke clipboard');
+  }, []);
+
+  const handleCloseRightPane = useCallback(() => {
+    setIsSideQuestionOpen(false);
+  }, []);
+
+  const workspaceBackgroundTasks = useMemo(
+    () =>
+      subagentSwarms
+        .flatMap((entry) => entry.swarm?.workers || [])
+        .slice(-8)
+        .map((w, idx) => ({
+          id: w.id || `sub-${idx}`,
+          label: w.id || w.name || 'Subagent',
+          status: w.status || '',
+        })),
+    [subagentSwarms]
+  );
+
+  const openRightPaneTo = useCallback((tab) => {
+    setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const [overviewGitStats, setOverviewGitStats] = useState(null);
+  useEffect(() => {
+    if (currentView !== 'chat' || messages.length === 0 || isSideQuestionOpen || !activeProjectPath) return;
+    let active = true;
+    const params = new URLSearchParams({ root: activeProjectPath });
+    fetch(`/api/workspace/git-review?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active) return;
+        if (data?.success && data.isGitRepo) {
+          setOverviewGitStats(data.summary || { additions: 0, deletions: 0, fileCount: 0 });
+        } else {
+          setOverviewGitStats(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentView, isSideQuestionOpen, activeProjectPath, isGenerating]);
 
   // Auto-open right sidebar at ~40% width ONLY when AI is actively generating a new subagent swarm
   useEffect(() => {
@@ -3145,6 +3383,46 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }
   };
 
+  const workspaceBtwProps = useMemo(
+    () => ({
+      topics: btwTopics,
+      activeTopicId: activeBtwTopicId,
+      onSelectTopic: (id) => setActiveBtwTopicId(id),
+      onNewTopic: () => setActiveBtwTopicId(null),
+      onDeleteTopic: (id) => {
+        setBtwTopics((prev) => {
+          const next = prev.filter((t) => t.id !== id);
+          if (activeBtwTopicId === id) {
+            setActiveBtwTopicId(next[0]?.id || null);
+          }
+          return next;
+        });
+      },
+      onSendQuestion: handleSendBtwQuestion,
+      onCancelQuestion: handleCancelBtw,
+      onInjectToMain: (answer) => {
+        setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
+        setCurrentView('chat');
+        showToast('Jawaban disisipkan ke kotak input utama');
+      },
+      model: selectedModel,
+      reasoningTier,
+      onApproveTool: handleApproveTool,
+      onRejectTool: handleRejectTool,
+      onChooseOption: handleChooseOption,
+      isStreaming: isBtwStreaming,
+      streamingTopicId: streamingBtwTopicId,
+    }),
+    [
+      btwTopics,
+      activeBtwTopicId,
+      selectedModel,
+      reasoningTier,
+      isBtwStreaming,
+      streamingBtwTopicId,
+    ]
+  );
+
   const executeCliSlashCommand = async (rawCommandText) => {
     const clean = rawCommandText.trim();
     const spaceIdx = clean.indexOf(' ');
@@ -3453,9 +3731,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         };
         finalSessions = [newSess, ...prev];
       }
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(finalSessions));
-      } catch {}
+      persistSessionsLightweight(finalSessions);
       return finalSessions;
     });
 
@@ -3958,9 +4234,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       // Persist latest sessions state to disk and server
       setSessions((latest) => {
-        try {
-          localStorage.setItem('orion_chat_sessions', JSON.stringify(latest));
-        } catch {}
+        persistSessionsLightweight(latest);
         fetch('/api/chat/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3997,8 +4271,253 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }).catch(() => {});
   };
 
-  const handleRemoveQueuedMessage = (id) => {
+  const fetchAgentState = useCallback(async () => {
+    if (!activeSessionId) return;
+    try {
+      const params = new URLSearchParams({ sessionId: activeSessionId });
+      if (activeProjectPath) params.set('workspaceRoot', activeProjectPath);
+      const res = await fetch(`/api/agent/state?${params.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success) return;
+      if (data.active && data.state) {
+        setAgentState(data.state);
+        if (Array.isArray(data.state.queuedMessages)) {
+          const serverQueued = data.state.queuedMessages.map((entry, idx) => ({
+            id: `srv-q-${activeSessionId}-${idx}-${typeof entry === 'string' ? entry.slice(0, 16) : entry?.id || idx}`,
+            sessionId: activeSessionId,
+            text: typeof entry === 'string' ? entry : (entry?.message || entry?.text || ''),
+            fromServer: true,
+            serverIndex: idx,
+          }));
+          setQueuedMessages((prev) => {
+            const otherSessions = prev.filter((q) => q.sessionId !== activeSessionId);
+            const localOnly = prev.filter((q) => q.sessionId === activeSessionId && !q.fromServer);
+            return [...otherSessions, ...serverQueued, ...localOnly];
+          });
+        }
+      } else {
+        setAgentState(data.state || null);
+        setQueuedMessages((prev) => prev.filter((q) => q.sessionId !== activeSessionId || !q.fromServer));
+      }
+    } catch {
+      // Gracefully ignore when endpoint is unavailable
+    }
+  }, [activeSessionId, activeProjectPath]);
+
+  // Fetch agent state on session switch
+  useEffect(() => {
+    if (currentView === 'chat' && activeSessionId) {
+      fetchAgentState();
+    }
+  }, [activeSessionId, activeProjectPath, currentView, fetchAgentState]);
+
+  // Fetch agent state whenever a streaming turn finishes
+  const wasGeneratingForStateRef = useRef(false);
+  useEffect(() => {
+    if (wasGeneratingForStateRef.current && !isGenerating) {
+      fetchAgentState();
+    }
+    wasGeneratingForStateRef.current = isGenerating;
+  }, [isGenerating, fetchAgentState]);
+
+  // Close engine popover on outside click or Escape
+  useEffect(() => {
+    if (!isEngineMenuOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (engineMenuRef.current && !engineMenuRef.current.contains(e.target)) {
+        setIsEngineMenuOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setIsEngineMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isEngineMenuOpen]);
+
+  const runAgentPowerCommand = useCallback(
+    async (command, args = '') => {
+      if (!activeSessionId || engineBusy) return;
+      setEngineBusy(true);
+      try {
+        const res = await fetch('/api/agent/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            command,
+            args,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || json.success === false) {
+          throw new Error(json?.message || `Gagal menjalankan /${command}`);
+        }
+        showToast(json.message || `/${command} selesai.`);
+        if (command === 'goal' && args && !['pause', 'resume', 'drop'].includes(args.toLowerCase())) {
+          setGoalInput('');
+        }
+        if (command === 'handoff' || command === 'fork') {
+          const nextId = json.sessionId || json.data?.sessionId || json.session?.id;
+          fetchServerSessions(false, true);
+          if (nextId && nextId !== activeSessionId) {
+            setActiveSessionId(nextId);
+            hydrateSessionMessages(nextId, true);
+          }
+          setIsEngineMenuOpen(false);
+        }
+        fetchAgentState();
+      } catch (err) {
+        showToast(err.message || `Gagal menjalankan /${command}`);
+      } finally {
+        setEngineBusy(false);
+      }
+    },
+    [activeSessionId, activeProjectPath, engineBusy, fetchAgentState, fetchServerSessions, hydrateSessionMessages]
+  );
+
+  const handleSteerAgent = async () => {
+    const message = input.trim();
+    if (!message || !activeSessionId) return;
+    setInput('');
+    try {
+      const res = await fetch('/api/agent/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          message,
+          mode: 'steer',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.success === false) {
+        throw new Error(json?.message || 'Gagal mengirim steer');
+      }
+      showToast('Instruksi steer dikirim ke agen');
+      fetchAgentState();
+    } catch (err) {
+      showToast(err.message || 'Gagal mengirim steer');
+    }
+  };
+
+  const handleQueueAgentMessage = async () => {
+    const rawUserText = input.trim();
+    if (!rawUserText && attachments.length === 0 && !activeSkill) return;
+
+    // If attachments or skill are present, use local queue directly
+    if (attachments.length > 0 || activeSkill) {
+      handleSendMessage();
+      return;
+    }
+
+    const optimisticId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setInput('');
+    setQueuedMessages((prev) => [
+      ...prev,
+      {
+        id: optimisticId,
+        sessionId: activeSessionId,
+        text: rawUserText,
+        attachments: [],
+        skill: null,
+        fromServer: true,
+      },
+    ]);
+    skipAutoQueueRef.current = false;
+
+    try {
+      const res = await fetch('/api/agent/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          message: rawUserText,
+          mode: 'follow_up',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.success === false) {
+        // Fallback to local queue dispatch if backend has no active session
+        setQueuedMessages((prev) =>
+          prev.map((q) => (q.id === optimisticId ? { ...q, fromServer: false } : q))
+        );
+        showToast('Ditambahkan ke antrean lokal');
+        return;
+      }
+      showToast('Pesan ditambahkan ke antrean agen');
+      fetchAgentState();
+    } catch {
+      setQueuedMessages((prev) =>
+        prev.map((q) => (q.id === optimisticId ? { ...q, fromServer: false } : q))
+      );
+      showToast('Ditambahkan ke antrean lokal');
+    }
+  };
+
+  const handlePromoteQueuedMessage = async (item, index) => {
+    if (!item) return;
+    if (item.fromServer) {
+      setQueuedMessages((prev) => {
+        const sessionItems = prev.filter((q) => q.sessionId === activeSessionId);
+        const others = prev.filter((q) => q.sessionId !== activeSessionId);
+        const targetIdx = sessionItems.findIndex((q) => q.id === item.id);
+        if (targetIdx <= 0) return prev;
+        const reordered = [
+          sessionItems[targetIdx],
+          ...sessionItems.slice(0, targetIdx),
+          ...sessionItems.slice(targetIdx + 1),
+        ];
+        return [...others, ...reordered];
+      });
+      try {
+        await fetch('/api/agent/queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            action: 'promote',
+            index: typeof item.serverIndex === 'number' ? item.serverIndex : index,
+          }),
+        });
+        fetchAgentState();
+      } catch {
+        // keep optimistic order
+      }
+      return;
+    }
+    handleSendQueuedMessageNow(item.id);
+  };
+
+  const handleRemoveQueuedMessage = async (id, index, item = null) => {
+    const target = item || queuedMessages.find((q) => q.id === id);
     setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+    if (target?.fromServer) {
+      try {
+        await fetch('/api/agent/queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            action: 'remove',
+            index: typeof target.serverIndex === 'number' ? target.serverIndex : index,
+          }),
+        });
+        fetchAgentState();
+      } catch {
+        // optimistic removal already applied
+      }
+    }
   };
 
   const handleEditQueuedMessage = (id) => {
@@ -4038,7 +4557,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       return () => clearTimeout(timer);
     }
     if (skipAutoQueueRef.current) return;
-    const nextItem = queuedMessages.find((q) => q.sessionId === activeSessionId);
+    const nextItem = queuedMessages.find((q) => q.sessionId === activeSessionId && !q.fromServer);
     if (!nextItem) return;
     const timer = setTimeout(() => {
       setQueuedMessages((prev) => prev.filter((q) => q.id !== nextItem.id));
@@ -4287,6 +4806,157 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
             </div>
 
             <div className="header-simple-right">
+              {currentView === 'chat' && (
+                <div className="header-engine-wrap" ref={engineMenuRef}>
+                  <button
+                    type="button"
+                    className={`header-engine-pill ${isEngineMenuOpen ? 'is-open' : ''} ${agentState?.goal?.active || agentState?.goal?.status === 'running' ? 'has-goal' : ''}`}
+                    onClick={() => {
+                      setIsEngineMenuOpen((prev) => {
+                        const next = !prev;
+                        if (next) fetchAgentState();
+                        return next;
+                      });
+                    }}
+                    title="Konteks & Aksi Mesin Agen"
+                    aria-label="Konteks dan aksi mesin agen"
+                    aria-expanded={isEngineMenuOpen}
+                  >
+                    <Zap size={12} />
+                    <span>
+                      {typeof agentState?.contextPercent === 'number'
+                        ? `ctx ${Math.round(agentState.contextPercent)}%`
+                        : 'Engine'}
+                    </span>
+                    {(agentState?.goal?.active || agentState?.goal?.status === 'running') && (
+                      <span className="header-engine-goal-dot" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {isEngineMenuOpen && (
+                    <div className="header-engine-popover" role="menu">
+                      <div className="header-engine-pop-head">
+                        <span className="header-engine-pop-title">Agent Engine</span>
+                        {agentState && (
+                          <span className="header-engine-pop-meta">
+                            {typeof agentState.contextPercent === 'number'
+                              ? `${Math.round(agentState.contextPercent)}% ctx`
+                              : 'Aktif'}
+                            {typeof agentState.totalTokens === 'number' && agentState.totalTokens > 0
+                              ? ` · ${agentState.totalTokens.toLocaleString()} tok`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="header-engine-pop-actions">
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('compact')}
+                        >
+                          <Minimize2 size={13} />
+                          <span>Compact Context</span>
+                          <kbd>/compact</kbd>
+                        </button>
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('handoff')}
+                        >
+                          <ArrowRightLeft size={13} />
+                          <span>Handoff Sesi Baru</span>
+                          <kbd>/handoff</kbd>
+                        </button>
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('fork')}
+                        >
+                          <GitFork size={13} />
+                          <span>Fork Percakapan</span>
+                          <kbd>/fork</kbd>
+                        </button>
+                      </div>
+
+                      <div className="header-engine-goal-box">
+                        <div className="header-engine-goal-label">
+                          <Target size={12} />
+                          <span>Autonomous Goal</span>
+                        </div>
+                        {agentState?.goal && (agentState.goal.active || agentState.goal.status === 'running' || agentState.goal.status === 'paused') ? (
+                          <div className="header-engine-goal-active">
+                            <p className="header-engine-goal-desc">
+                              {agentState.goal.target || agentState.goal.description || agentState.goal.goal || 'Goal aktif berjalan'}
+                            </p>
+                            <div className="header-engine-goal-btns">
+                              {agentState.goal.status === 'paused' ? (
+                                <button
+                                  type="button"
+                                  className="header-engine-goal-btn"
+                                  disabled={engineBusy}
+                                  onClick={() => runAgentPowerCommand('goal', 'resume')}
+                                >
+                                  <Play size={11} />
+                                  <span>Resume</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="header-engine-goal-btn"
+                                  disabled={engineBusy}
+                                  onClick={() => runAgentPowerCommand('goal', 'pause')}
+                                >
+                                  <Pause size={11} />
+                                  <span>Pause</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="header-engine-goal-btn is-danger"
+                                disabled={engineBusy}
+                                onClick={() => runAgentPowerCommand('goal', 'drop')}
+                              >
+                                <X size={11} />
+                                <span>Drop</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <form
+                            className="header-engine-goal-form"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const target = goalInput.trim();
+                              if (!target) return;
+                              runAgentPowerCommand('goal', target);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="header-engine-goal-input"
+                              placeholder="Target /goal..."
+                              value={goalInput}
+                              onChange={(e) => setGoalInput(e.target.value)}
+                            />
+                            <button
+                              type="submit"
+                              className="header-engine-goal-start"
+                              disabled={!goalInput.trim() || engineBusy}
+                            >
+                              Mulai
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {currentView === 'chat' && messages.length > 0 && (
                 <>
                   <button
@@ -4424,7 +5094,85 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           </div>
         ) : (
           <div className={`chat-workspace-split ${isSideQuestionOpen ? 'has-side-pane' : ''}`}>
-            <div className="chat-primary-column">
+            <div className={`chat-primary-column ${reasoningTier === 'max' ? 'is-max-tier' : ''} ${isMaxImpact ? 'is-max-impact' : ''}`}>
+            {/* Cosmic Blue Pixel Wave Beam + Impact Flash rising from input when Max tier is selected */}
+            {reasoningTier === 'max' && (
+              <div className="max-wave-stage" aria-hidden="true">
+                <div className="max-wave-ambient" />
+                {maxWaveNonce > 0 && (
+                  <>
+                    <MaxPixelWaveOverlay triggerNonce={maxWaveNonce} />
+                    <div key={maxWaveNonce} className="max-wave-flash" />
+                  </>
+                )}
+              </div>
+            )}
+            {/* Floating Overview Card on Wide / Fullscreen View when Chat has messages & Right Pane is Closed */}
+            {currentView === 'chat' && messages.length > 0 && !isSideQuestionOpen && (
+              <aside className="ag-overview-card" aria-label="Workspace Overview">
+                <div className="ag-overview-head">
+                  <span>Overview</span>
+                </div>
+                <div className="ag-overview-list">
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('review')}
+                  >
+                    <FileDiff size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Review</span>
+                    {overviewGitStats && (overviewGitStats.additions > 0 || overviewGitStats.deletions > 0) && (
+                      <span className="ag-overview-diff">
+                        <span className="is-add">+{overviewGitStats.additions}</span>{' '}
+                        <span className="is-del">-{overviewGitStats.deletions}</span>
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('files')}
+                  >
+                    <FileText size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Files</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('terminal')}
+                  >
+                    <Terminal size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Terminal</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('btw')}
+                  >
+                    <MessageSquarePlus size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Side Question</span>
+                  </button>
+                </div>
+                <div className="ag-overview-divider" />
+                <button
+                  type="button"
+                  className="ag-overview-footer-row"
+                  onClick={() => openRightPaneTo('subagents')}
+                >
+                  <span>Subagents</span>
+                  <span className="ag-overview-count">{workspaceBackgroundTasks.length}</span>
+                </button>
+                <div className="ag-overview-divider" />
+                <button
+                  type="button"
+                  className="ag-overview-footer-row"
+                  onClick={() => openRightPaneTo('launcher')}
+                >
+                  <span>Background Tasks</span>
+                  <span className="ag-overview-count">{workspaceBackgroundTasks.length}</span>
+                </button>
+              </aside>
+            )}
             {/* Message Stream or Unified Spatial Hero (Seamless shared elements) */}
             <div
               ref={messagesContainerRef}
@@ -4656,6 +5404,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                                         onReject={handleRejectTool}
                                         onChooseOption={handleChooseOption}
                                         onOpenSubagents={openSubagentsPane}
+                                        onOpenFile={handleOpenFileInPane}
                                       />
                                     )
                                   )}
@@ -4672,6 +5421,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                                       onReject={handleRejectTool}
                                       onChooseOption={handleChooseOption}
                                       onOpenSubagents={openSubagentsPane}
+                                      onOpenFile={handleOpenFileInPane}
                                     />
                                   ))}
                                 </div>
@@ -4921,8 +5671,11 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           onChoosePromptOption={handleChooseOption}
           queuedMessages={queuedMessages.filter((q) => q.sessionId === activeSessionId)}
           onSendQueuedNow={handleSendQueuedMessageNow}
+          onPromoteQueued={handlePromoteQueuedMessage}
           onEditQueued={handleEditQueuedMessage}
           onRemoveQueued={handleRemoveQueuedMessage}
+          onSteer={handleSteerAgent}
+          onQueueMessage={handleQueueAgentMessage}
         />
 
         {/* Ambient Voice Calling Overlay with Equalizer Wave Visualizer */}
@@ -4970,57 +5723,25 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         />
             </div>
 
-            <WorkspaceSidePane
-              isOpen={isSideQuestionOpen}
-              width={btwPaneWidth}
-              onResizeWidth={handleBtwWidthChange}
-              onClose={() => setIsSideQuestionOpen(false)}
-              workspaceRoot={activeProjectPath}
-              requestedTab={rightPaneTabRequest.tab}
-              requestedTabNonce={rightPaneTabRequest.nonce}
-              subagentSwarms={subagentSwarms}
-              backgroundTasks={subagentSwarms
-                .flatMap((entry) => entry.swarm?.workers || [])
-                .slice(-8)
-                .map((w, idx) => ({
-                  id: w.id || `sub-${idx}`,
-                  label: w.id || w.name || 'Subagent',
-                  status: w.status || '',
-                }))}
-              onCopyText={(text) => {
-                navigator.clipboard?.writeText(text);
-                showToast('Disalin ke clipboard');
-              }}
-              btwProps={{
-                topics: btwTopics,
-                activeTopicId: activeBtwTopicId,
-                onSelectTopic: (id) => setActiveBtwTopicId(id),
-                onNewTopic: () => setActiveBtwTopicId(null),
-                onDeleteTopic: (id) => {
-                  setBtwTopics((prev) => {
-                    const next = prev.filter((t) => t.id !== id);
-                    if (activeBtwTopicId === id) {
-                      setActiveBtwTopicId(next[0]?.id || null);
-                    }
-                    return next;
-                  });
-                },
-                onSendQuestion: handleSendBtwQuestion,
-                onCancelQuestion: handleCancelBtw,
-                onInjectToMain: (answer) => {
-                  setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
-                  setCurrentView('chat');
-                  showToast('Jawaban disisipkan ke kotak input utama');
-                },
-                model: selectedModel,
-                reasoningTier,
-                onApproveTool: handleApproveTool,
-                onRejectTool: handleRejectTool,
-                onChooseOption: handleChooseOption,
-                isStreaming: isBtwStreaming,
-                streamingTopicId: streamingBtwTopicId,
-              }}
-            />
+            <ErrorBoundary variant="panel" title="Panel Workspace">
+              <WorkspaceSidePane
+                isOpen={isSideQuestionOpen}
+                width={btwPaneWidth}
+                onResizeWidth={handleBtwWidthChange}
+                onClose={handleCloseRightPane}
+                sessionId={activeSessionId}
+                workspaceRoot={activeProjectPath}
+                requestedTab={rightPaneTabRequest.tab}
+                requestedTabNonce={rightPaneTabRequest.nonce}
+                requestedFile={rightPaneFileRequest.file}
+                requestedFileNonce={rightPaneFileRequest.nonce}
+                subagentSwarms={subagentSwarms}
+                backgroundTasks={workspaceBackgroundTasks}
+                onCopyText={handleCopyToClipboard}
+                onShowToast={showToast}
+                btwProps={workspaceBtwProps}
+              />
+            </ErrorBoundary>
           </div>
         )}
         </Suspense>

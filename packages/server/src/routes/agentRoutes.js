@@ -11,6 +11,11 @@ import {
   cancelCliEngineBtw,
   getCliEngineBtwHistory,
   runCliEngineCommand,
+  steerCliEngineSession,
+  manageCliEngineQueue,
+  getCliEngineState,
+  steerCliSubagent,
+  cancelCliSubagent,
 } from '../agent/cliEngineBridge.js';
 import { TOOL_DEFINITIONS } from '../agent/tools.js';
 import { chatRateLimiter, validateChatInput } from '../middleware/security.js';
@@ -228,6 +233,133 @@ router.post('/command', async (req, res) => {
       workspaceRoot: effectiveWorkspace,
       command,
       args,
+      orionApiKey,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/agent/state - Poll live CLI engine state without spawning a cold process
+router.get('/state', async (req, res) => {
+  const sessionId = typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+    ? req.query.sessionId.trim()
+    : 'default';
+  const effectiveWorkspace = typeof req.query.workspaceRoot === 'string' && req.query.workspaceRoot.trim()
+    ? req.query.workspaceRoot.trim()
+    : getDefaultWorkspacePath();
+  try {
+    const result = await getCliEngineState({ sessionId, workspaceRoot: effectiveWorkspace });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, available: isCliEngineAvailable(), active: false, state: null, message: err.message });
+  }
+});
+
+// POST /api/agent/steer - Send live steer or follow-up message to active CLI session
+router.post('/steer', async (req, res) => {
+  if (!isCliEngineAvailable()) {
+    return res.status(503).json({ success: false, message: 'Orion CLI Engine tidak tersedia.' });
+  }
+  const { sessionId = 'default', workspaceRoot, message, mode = 'steer', orionApiKey = null } = req.body || {};
+  if (typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ success: false, message: 'message wajib diisi.' });
+  }
+  if (mode !== 'steer' && mode !== 'follow_up') {
+    return res.status(400).json({ success: false, message: 'mode harus "steer" atau "follow_up".' });
+  }
+  const effectiveWorkspace = (typeof workspaceRoot === 'string' && workspaceRoot.trim())
+    ? workspaceRoot.trim()
+    : getDefaultWorkspacePath();
+  try {
+    const result = await steerCliEngineSession({
+      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'default',
+      workspaceRoot: effectiveWorkspace,
+      message: message.trim(),
+      mode,
+      orionApiKey,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/agent/queue - Promote or remove a queued message in active CLI session
+router.post('/queue', async (req, res) => {
+  if (!isCliEngineAvailable()) {
+    return res.status(503).json({ success: false, message: 'Orion CLI Engine tidak tersedia.' });
+  }
+  const { sessionId = 'default', workspaceRoot, action, index = 0, message = null, queue = null, orionApiKey = null } = req.body || {};
+  if (action !== 'promote' && action !== 'remove') {
+    return res.status(400).json({ success: false, message: 'action harus "promote" atau "remove".' });
+  }
+  const effectiveWorkspace = (typeof workspaceRoot === 'string' && workspaceRoot.trim())
+    ? workspaceRoot.trim()
+    : getDefaultWorkspacePath();
+  try {
+    const result = await manageCliEngineQueue({
+      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'default',
+      workspaceRoot: effectiveWorkspace,
+      action,
+      index: Number.isInteger(index) ? index : Number.parseInt(index, 10) || 0,
+      message,
+      queue,
+      orionApiKey,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/agent/subagent/steer - Steer a running CLI subagent
+router.post('/subagent/steer', async (req, res) => {
+  if (!isCliEngineAvailable()) {
+    return res.status(503).json({ success: false, message: 'Orion CLI Engine tidak tersedia.' });
+  }
+  const { sessionId = 'default', workspaceRoot, agentId, message, orionApiKey = null } = req.body || {};
+  if (typeof agentId !== 'string' || !agentId.trim()) {
+    return res.status(400).json({ success: false, message: 'agentId wajib diisi.' });
+  }
+  if (typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ success: false, message: 'message wajib diisi.' });
+  }
+  const effectiveWorkspace = (typeof workspaceRoot === 'string' && workspaceRoot.trim())
+    ? workspaceRoot.trim()
+    : getDefaultWorkspacePath();
+  try {
+    const result = await steerCliSubagent({
+      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'default',
+      workspaceRoot: effectiveWorkspace,
+      agentId: agentId.trim(),
+      message: message.trim(),
+      orionApiKey,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/agent/subagent/cancel - Cancel a running CLI subagent
+router.post('/subagent/cancel', async (req, res) => {
+  if (!isCliEngineAvailable()) {
+    return res.status(503).json({ success: false, message: 'Orion CLI Engine tidak tersedia.' });
+  }
+  const { sessionId = 'default', workspaceRoot, agentId, orionApiKey = null } = req.body || {};
+  if (typeof agentId !== 'string' || !agentId.trim()) {
+    return res.status(400).json({ success: false, message: 'agentId wajib diisi.' });
+  }
+  const effectiveWorkspace = (typeof workspaceRoot === 'string' && workspaceRoot.trim())
+    ? workspaceRoot.trim()
+    : getDefaultWorkspacePath();
+  try {
+    const result = await cancelCliSubagent({
+      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'default',
+      workspaceRoot: effectiveWorkspace,
+      agentId: agentId.trim(),
       orionApiKey,
     });
     res.json(result);

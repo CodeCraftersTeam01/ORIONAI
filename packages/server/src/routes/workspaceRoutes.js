@@ -4,6 +4,7 @@ import path from 'path';
 import os from 'os';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
+import { getInstalledSkills } from '../services/skillService.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -605,16 +606,90 @@ router.get('/files', async (req, res) => {
   });
 });
 
+async function resolveSkillUriFile(skillUri, root) {
+  const raw = String(skillUri || '').replace(/^skill:\/\//i, '').trim();
+  if (!raw) return null;
+  const parts = raw.split('/').filter(Boolean);
+  const skillName = (parts[0] || '').toLowerCase();
+  const subPath = parts.slice(1).join('/');
+  if (!skillName || skillName === '.' || skillName === '..') return null;
+
+  let folderPath = null;
+  let defaultFile = null;
+
+  try {
+    const skills = await getInstalledSkills(root);
+    const match = skills.find(
+      (s) =>
+        String(s.id || '').toLowerCase() === skillName ||
+        String(s.name || '').toLowerCase() === skillName
+    );
+    if (match?.folderPath) {
+      folderPath = match.folderPath;
+      defaultFile = match.filePath || path.join(match.folderPath, 'SKILL.md');
+    }
+  } catch {
+    // fallback to filesystem scan below
+  }
+
+  if (!folderPath) {
+    const home = os.homedir();
+    const candidates = [
+      path.join(home, '.orion-cli', 'agent', 'skills', skillName),
+      path.join(home, '.claude', 'skills', skillName),
+      path.join(home, '.agents', 'skills', skillName),
+      path.join(home, '.gemini', 'config', 'skills', skillName),
+      path.join(home, '.gemini', 'antigravity', 'builtin', 'skills', skillName),
+    ];
+    // Also check ~/.gemini/config/plugins/*/skills/<skillName>
+    const pluginsDir = path.join(home, '.gemini', 'config', 'plugins');
+    if (fs.existsSync(pluginsDir)) {
+      try {
+        for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            candidates.push(path.join(pluginsDir, ent.name, 'skills', skillName));
+          }
+        }
+      } catch {}
+    }
+    for (const dir of candidates) {
+      const skillMd = path.join(dir, 'SKILL.md');
+      if (fs.existsSync(skillMd) && fs.statSync(skillMd).isFile()) {
+        folderPath = dir;
+        defaultFile = skillMd;
+        break;
+      }
+    }
+  }
+
+  if (!folderPath) return null;
+  const resolvedFolder = path.resolve(folderPath);
+  const target = subPath ? path.resolve(resolvedFolder, subPath) : path.resolve(defaultFile || path.join(resolvedFolder, 'SKILL.md'));
+  if (target !== resolvedFolder && !target.startsWith(resolvedFolder + path.sep)) {
+    return null;
+  }
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
+  return target;
+}
+
 // GET /api/workspace/file?root=<path>&file=<relPath>
-router.get('/file', (req, res) => {
+router.get('/file', async (req, res) => {
   const root = resolveWorkspaceRoot(req.query.root);
   const rel = typeof req.query.file === 'string' ? req.query.file.trim() : '';
   if (!root || !rel) {
     return res.status(400).json({ success: false, message: 'Parameter root dan file wajib diisi.' });
   }
-  const resolved = path.resolve(root, rel);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    return res.status(403).json({ success: false, message: 'Akses di luar workspace ditolak.' });
+  let resolved;
+  if (/^skill:\/\//i.test(rel)) {
+    resolved = await resolveSkillUriFile(rel, root);
+    if (!resolved) {
+      return res.status(404).json({ success: false, message: `Skill '${rel}' tidak ditemukan.` });
+    }
+  } else {
+    resolved = path.resolve(root, rel);
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      return res.status(403).json({ success: false, message: 'Akses di luar workspace ditolak.' });
+    }
   }
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
     return res.status(404).json({ success: false, message: 'File tidak ditemukan.' });
@@ -726,6 +801,170 @@ router.post('/terminal/exec', (req, res) => {
       promptHost,
     });
   });
+});
+
+const activeTerminalRuns = new Map();
+
+// POST /api/workspace/terminal/stream
+router.post('/terminal/stream', (req, res) => {
+  const root = resolveWorkspaceRoot(req.body?.root);
+  if (!root) {
+    return res.status(404).json({ success: false, message: 'Workspace tidak ditemukan.' });
+  }
+  const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+  const rawCwd = typeof req.body?.cwd === 'string' && req.body.cwd.trim() ? path.resolve(req.body.cwd.trim()) : root;
+  const cwd = fs.existsSync(rawCwd) && fs.statSync(rawCwd).isDirectory() ? rawCwd : root;
+  const runId = typeof req.body?.runId === 'string' && req.body.runId.trim()
+    ? req.body.runId.trim()
+    : `term-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const promptUser = os.userInfo().username || 'user';
+  const promptHost = os.hostname().replace(/\.local$/, '');
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (payload) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  sendEvent({ type: 'start', runId, cwd, promptUser, promptHost });
+
+  if (!command) {
+    sendEvent({ type: 'done', exitCode: 0, cwd, promptUser, promptHost });
+    return res.end();
+  }
+
+  const marker = '__ORION_PWD_MARKER__';
+  const isWin = process.platform === 'win32';
+  const shellBin = isWin ? 'cmd.exe' : (process.env.SHELL || '/bin/zsh');
+  const wrappedCmd = isWin
+    ? `${command} & echo ${marker} & cd`
+    : `${command}\n__orion_rc=$?\nprintf "\\n${marker}%s\\n" "$PWD"\nexit $__orion_rc`;
+  const shellArgs = isWin ? ['/c', wrappedCmd] : ['-c', wrappedCmd];
+
+  const child = spawn(shellBin, shellArgs, {
+    cwd,
+    env: { ...process.env, TERM: 'dumb', FORCE_COLOR: '0' },
+  });
+  activeTerminalRuns.set(runId, child);
+
+  let finished = false;
+  let pending = '';
+  let capturingMarker = false;
+  let markerBuffer = '';
+  const keepTail = marker.length + 1;
+
+  const timer = setTimeout(() => {
+    if (!finished) {
+      try { child.kill('SIGTERM'); } catch {}
+    }
+  }, 120000);
+
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (activeTerminalRuns.get(runId) === child) {
+      activeTerminalRuns.delete(runId);
+    }
+  };
+
+  res.on('close', () => {
+    if (!finished) {
+      finished = true;
+      cleanup();
+      try { child.kill('SIGTERM'); } catch {}
+    }
+  });
+
+  child.stdout.on('data', (chunk) => {
+    if (finished) return;
+    const text = chunk.toString('utf8');
+    if (capturingMarker) {
+      markerBuffer += text;
+      return;
+    }
+    pending += text;
+    const markerIdx = pending.indexOf(marker);
+    if (markerIdx !== -1) {
+      const before = pending.slice(0, markerIdx).replace(/\r?\n$/, '');
+      if (before) sendEvent({ type: 'stdout', chunk: before });
+      capturingMarker = true;
+      markerBuffer = pending.slice(markerIdx + marker.length);
+      pending = '';
+    } else if (pending.length > keepTail) {
+      const emitChunk = pending.slice(0, pending.length - keepTail);
+      pending = pending.slice(pending.length - keepTail);
+      sendEvent({ type: 'stdout', chunk: emitChunk });
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    if (finished) return;
+    const text = chunk.toString('utf8');
+    if (text) sendEvent({ type: 'stderr', chunk: text });
+  });
+
+  child.on('error', (err) => {
+    cleanup();
+    if (finished) return;
+    finished = true;
+    sendEvent({ type: 'stderr', chunk: err.message });
+    sendEvent({ type: 'done', exitCode: 1, cwd, promptUser, promptHost });
+    res.end();
+  });
+
+  child.on('close', (code) => {
+    cleanup();
+    if (finished) return;
+    finished = true;
+    if (!capturingMarker && pending) {
+      const markerIdx = pending.indexOf(marker);
+      if (markerIdx !== -1) {
+        const before = pending.slice(0, markerIdx).replace(/\r?\n$/, '');
+        if (before) sendEvent({ type: 'stdout', chunk: before });
+        capturingMarker = true;
+        markerBuffer = pending.slice(markerIdx + marker.length);
+      } else {
+        sendEvent({ type: 'stdout', chunk: pending });
+      }
+    }
+    let nextCwd = cwd;
+    if (capturingMarker) {
+      const after = markerBuffer.trim().split(/\r?\n/)[0]?.trim();
+      if (after && fs.existsSync(after)) nextCwd = after;
+    }
+    sendEvent({
+      type: 'done',
+      exitCode: typeof code === 'number' ? code : 0,
+      cwd: nextCwd,
+      promptUser,
+      promptHost,
+    });
+    res.end();
+  });
+});
+
+// POST /api/workspace/terminal/stop
+router.post('/terminal/stop', (req, res) => {
+  const runId = typeof req.body?.runId === 'string' ? req.body.runId.trim() : '';
+  const child = runId ? activeTerminalRuns.get(runId) : null;
+  if (!child) {
+    return res.json({ success: false, message: 'Tidak ada proses aktif.' });
+  }
+  try {
+    child.kill('SIGINT');
+  } catch {}
+  setTimeout(() => {
+    if (activeTerminalRuns.get(runId) === child && !child.killed) {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    }
+  }, 500);
+  return res.json({ success: true });
 });
 
 export default router;
