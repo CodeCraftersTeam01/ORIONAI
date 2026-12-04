@@ -687,9 +687,9 @@ describe("Agent hub row ordering", () => {
 		const hub = makeHub(agents);
 		hub.handleInput("t");
 
-		expect(Bun.stripANSI(headerLine(hub, "First"))).toContain("├── ⟳ First");
-		expect(Bun.stripANSI(headerLine(hub, "Grandchild"))).toContain("│   └── ⟳ Grandchild");
-		expect(Bun.stripANSI(headerLine(hub, "Last"))).toContain("└── ⟳ Last");
+		expect(Bun.stripANSI(headerLine(hub, "First"))).toMatch(/├── \S+ First/);
+		expect(Bun.stripANSI(headerLine(hub, "Grandchild"))).toMatch(/│   └── \S+ Grandchild/);
+		expect(Bun.stripANSI(headerLine(hub, "Last"))).toMatch(/└── \S+ Last/);
 
 		const details = ["Parent", "First", "Grandchild", "Last"].map(id =>
 			renderedRosterEntry(hub, id, 120).split("\n").slice(1),

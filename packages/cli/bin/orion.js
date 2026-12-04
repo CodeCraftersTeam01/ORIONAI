@@ -221,14 +221,14 @@ if (fs.existsSync(serverEnvPath)) {
 // Check if --help or -h or help (allow engine subcommand --help to pass through)
 const hasHelpFlag = args.includes('--help') || args.includes('-h') || args[0] === 'help';
 const hasServerFlagForHelp = args.some((a) =>
-  ['start', 'serve', 'server', '--view', '-o', '--open', 'view', '--bg', '-b', '--daemon', '--stop', 'stop', '--restart', 'restart', '--status', 'status', 'setup'].includes(a)
+  ['start', 'serve', 'server', 'gui', '--gui', '--view', '-o', '--open', 'view', '--bg', '-b', '--daemon', '--stop', 'stop', '--restart', 'restart', '--status', 'status', 'setup'].includes(a)
 );
 if (hasHelpFlag && (args.length === 1 || args[0] === 'help' || hasServerFlagForHelp || args.includes('--legacy'))) {
   console.log(`
 🌌 Orion CLI — Asisten Terminal & Platform Cerdas Kosmik (v${appVersion})
 
 Penggunaan Terminal AI (Orion CLI Engine):
-  orion                 Mulai Orion CLI interaktif di terminal
+  orion                 Mulai Orion CLI interaktif di terminal (ketik /gui untuk buka Web GUI)
   orion "<prompt>"      Kirim prompt langsung ke Orion CLI
   orion -p "<prompt>"   Mode cetak non-interaktif (one-shot print mode)
   orion --continue      Lanjutkan sesi Orion CLI terakhir
@@ -237,7 +237,8 @@ Penggunaan Terminal AI (Orion CLI Engine):
   orion --new, -n       Mulai sesi percakapan baru
   orion --legacy        Gunakan tampilan terminal chat Orion klasik
 
-Penggunaan Server & Antarmuka Web:
+Penggunaan Server & Antarmuka Web (CLI-Backed GUI):
+  orion gui, --gui      Jalankan Orion CLI Engine dengan antarmuka Web GUI di browser
   orion --view          Jalankan service dan buka antarmuka web di browser
   orion --view --bg     Jalankan service di latar belakang dan buka di browser (Rekomendasi)
   orion --bg, -b        Jalankan service server di latar belakang (daemon)
@@ -333,6 +334,8 @@ const isServerCommand =
   args.includes('start') ||
   args.includes('serve') ||
   args.includes('server') ||
+  args.includes('gui') ||
+  args.includes('--gui') ||
   args.includes('--restart') ||
   args.includes('restart') ||
   args.includes('--view') ||
@@ -440,6 +443,7 @@ if (isChatMode && !isServerCommand) {
     const engineEnv = {
       ...process.env,
       PI_CONFIG_DIR: process.env.PI_CONFIG_DIR || '.orion-cli',
+      ORION_CLI_BIN: __filename,
     };
     const result = spawnSync(bunBin, [engineCliPath, ...forwardArgs], {
       stdio: 'inherit',
@@ -466,6 +470,8 @@ if (isChatMode && !isServerCommand) {
 }
 
 const shouldView =
+  args.includes('gui') ||
+  args.includes('--gui') ||
   args.includes('--view') ||
   args.includes('-o') ||
   args.includes('--open') ||

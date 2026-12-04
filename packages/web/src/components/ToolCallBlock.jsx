@@ -6,6 +6,8 @@ import {
   Folder,
   Search,
   AlertTriangle,
+  CheckCircle2,
+  Circle,
   XCircle,
   ChevronDown,
   ChevronRight,
@@ -154,6 +156,8 @@ function ToolCallBlock({
   onApprove,
   onReject,
   onChooseOption,
+  onOpenSubagents,
+  onOpenFile,
   isApproving = false,
 }) {
   const status = toolCall.status || 'running';
@@ -240,6 +244,40 @@ function ToolCallBlock({
   const todoItems = useMemo(() => {
     if (toolName !== 'todo' && toolName !== 'todo_write') return [];
     const list = [];
+    const resultPhases = Array.isArray(result?.details?.phases)
+      ? result.details.phases
+      : Array.isArray(result?.phases)
+      ? result.phases
+      : null;
+
+    if (resultPhases && resultPhases.length > 0) {
+      for (const ph of resultPhases) {
+        for (const t of ph.tasks || []) {
+          const label = typeof t === 'string' ? t : t?.content || t?.title || t?.task || '';
+          if (label) list.push({ label, state: t?.status || 'pending' });
+        }
+      }
+      if (list.length > 0) return list;
+    }
+
+    const rawText = typeof result?.content === 'string' ? result.content : typeof result?.stdout === 'string' ? result.stdout : '';
+    if (rawText) {
+      for (const line of rawText.split('\n')) {
+        const m = line.match(/^\s*-\s*\[([ xX~•▸-])\]\s+(.+)$/);
+        if (m) {
+          const mark = m[1];
+          const state =
+            mark === 'x' || mark === 'X'
+              ? 'completed'
+              : mark === '~' || mark === '•' || mark === '▸'
+              ? 'in_progress'
+              : 'pending';
+          list.push({ label: m[2].trim(), state });
+        }
+      }
+      if (list.length > 0) return list;
+    }
+
     if (Array.isArray(args.items)) {
       for (const it of args.items) {
         if (typeof it === 'string') list.push({ label: it, state: 'pending' });
@@ -278,7 +316,7 @@ function ToolCallBlock({
       });
     }
     return list.filter((it) => it.label);
-  }, [toolName, args]);
+  }, [toolName, args, result]);
 
   const displayTarget = (() => {
     if (toolName === 'bash' || toolName === 'run_command') {
@@ -345,14 +383,92 @@ function ToolCallBlock({
   };
 
   const hasDiffStats = diffData && (diffData.added > 0 || diffData.removed > 0);
+  const isSwarmBlock = toolName === 'task' || toolName === 'swarm' || toolName === 'workpool';
+  const isTodoBlock = (toolName === 'todo' || toolName === 'todo_write') && todoItems.length > 0 && status !== 'error';
+
+  if (isTodoBlock) {
+    return (
+      <div className="ag-todo-card" role="list" aria-label="Daftar tugas">
+        {todoItems.map((it, idx) => {
+          const isDone = it.state === 'completed' || it.state === 'done';
+          const isActive = it.state === 'in_progress' || it.state === 'start' || it.state === 'running';
+          return (
+            <div
+              key={idx}
+              role="listitem"
+              className={`ag-todo-card-row ${isDone ? 'is-done' : isActive ? 'is-active' : 'is-pending'}`}
+            >
+              <span className="ag-todo-card-icon" aria-hidden="true">
+                {isDone ? (
+                  <CheckCircle2 size={15} />
+                ) : isActive ? (
+                  <span className="ag-todo-dots">
+                    <i />
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                ) : (
+                  <Circle size={14} />
+                )}
+              </span>
+              <span className="ag-todo-card-label">{it.label}</span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  if (isSwarmBlock) {
+    if (typeof onOpenSubagents === 'function') {
+      const swarm = result?.swarm;
+      const total = swarm?.total || (Array.isArray(args.tasks) ? args.tasks.length : args.task ? 1 : 0);
+      const done = swarm?.completed || (status === 'completed' ? total : 0);
+      const running = swarm?.running || (status === 'running' ? Math.max(1, total - done) : 0);
+      const isRunning = status === 'running' || running > 0;
+      const summaryLabel = total > 0 ? `${done}/${total} selesai` : isRunning ? 'Berjalan' : 'Selesai';
+      return (
+        <div className={`ag-tool-item status-${status} is-swarm-only`}>
+          <button
+            type="button"
+            className="ag-swarm-inline-link"
+            onClick={onOpenSubagents}
+            title="Buka panel Subagents di sidebar kanan"
+          >
+            <span className={`ag-swarm-inline-status ${isRunning ? 'is-running' : status === 'error' ? 'is-err' : 'is-done'}`}>
+              {isRunning ? <Loader2 size={13} className="spin-icon" /> : status === 'error' ? <XCircle size={13} /> : <CheckCircle2 size={13} />}
+            </span>
+            <span className="ag-swarm-inline-title">Subagents</span>
+            <span className="ag-swarm-inline-meta">{summaryLabel}</span>
+            <ChevronRight size={13} className="ag-swarm-inline-arrow" />
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className={`ag-tool-item status-${status} is-swarm-only`}>
+        <AgentSwarmPanel swarm={result?.swarm} args={args} status={status} />
+      </div>
+    );
+  }
+
+  const canOpenFile = isFileTool && Boolean(fullPath) && typeof onOpenFile === 'function';
 
   return (
     <div className={`ag-tool-item status-${status} ${isExpanded ? 'is-expanded' : ''}`}>
       {/* Antigravity Flat Single-Line Row */}
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
         className="ag-tool-row"
         onClick={handleToggle}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
         aria-expanded={isExpanded}
         title={fullPath || args.command || displayTarget}
       >
@@ -363,9 +479,35 @@ function ToolCallBlock({
         <FileTypeBadge filePath={fullPath} tool={toolName} />
 
         {displayTarget && (
-          <span className={`ag-tool-target ${isFileTool ? 'is-file' : ''}`}>
-            {displayTarget}
-          </span>
+          canOpenFile ? (
+            <button
+              type="button"
+              className="ag-tool-target is-file is-clickable"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(fullPath);
+              }}
+              title={`Buka ${fullPath}`}
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                margin: 0,
+                font: 'inherit',
+                color: 'inherit',
+                cursor: 'pointer',
+                textDecoration: 'underline',
+                textDecorationStyle: 'dotted',
+                textUnderlineOffset: '2px',
+              }}
+            >
+              {displayTarget}
+            </button>
+          ) : (
+            <span className={`ag-tool-target ${isFileTool ? 'is-file' : ''}`}>
+              {displayTarget}
+            </span>
+          )
         )}
 
         {lineRangeTag && (
@@ -410,7 +552,7 @@ function ToolCallBlock({
         <span className="ag-tool-row-chevron">
           {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </span>
-      </button>
+      </div>
 
       {todoItems.length > 0 && (
         <div className="ag-todo-inline">
@@ -427,10 +569,6 @@ function ToolCallBlock({
             </div>
           ))}
         </div>
-      )}
-
-      {(toolName === 'task' || toolName === 'swarm' || toolName === 'workpool' || result?.swarm) && (
-        <AgentSwarmPanel swarm={result?.swarm} args={args} status={status} />
       )}
 
       {/* Expanded Details Drawer (Antigravity Diff / Compact Code / Output) */}

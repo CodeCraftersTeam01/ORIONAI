@@ -206,6 +206,14 @@ export function getCliLoggedInProviders() {
   return results;
 }
 
+const parsedSessionCache = new Map();
+const MAX_TOOL_RESULT_CHARS = 12000;
+
+function capToolText(str) {
+  if (typeof str !== 'string' || str.length <= MAX_TOOL_RESULT_CHARS) return str;
+  return `${str.slice(0, MAX_TOOL_RESULT_CHARS)}\n... [truncated]`;
+}
+
 function collectJsonlFiles(dir, out = [], depth = 0) {
   if (!fs.existsSync(dir)) return out;
   let entries = [];
@@ -226,14 +234,19 @@ function collectJsonlFiles(dir, out = [], depth = 0) {
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       try {
         const stat = fs.statSync(full);
-        out.push({ filePath: full, mtimeMs: stat.mtimeMs });
+        out.push({ filePath: full, mtimeMs: stat.mtimeMs, size: stat.size });
       } catch {}
     }
   }
   return out;
 }
 
-function parseCliSessionFile(filePath, mtimeMs) {
+function parseCliSessionFile(filePath, mtimeMs, size) {
+  const cached = parsedSessionCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.session;
+  }
+
   let raw = '';
   try {
     raw = fs.readFileSync(filePath, 'utf8');
@@ -283,16 +296,54 @@ function parseCliSessionFile(filePath, mtimeMs) {
               .map((b) => b.text)
               .join('\n');
           }
+          resultText = capToolText(resultText);
           const isErr = Boolean(msg.isError);
           const matchTc = tcId ? lastMsg.toolCalls.find((t) => t.id === tcId) : lastMsg.toolCalls[lastMsg.toolCalls.length - 1];
           if (matchTc) {
             const lowerTool = String(matchTc.tool || '').toLowerCase();
             matchTc.status = isErr ? 'error' : 'completed';
+            const details = msg.details && typeof msg.details === 'object' ? msg.details : null;
+            let swarm = null;
+            if (details && (Array.isArray(details.results) || Array.isArray(details.progress))) {
+              const items = Array.isArray(details.results) && details.results.length > 0 ? details.results : (details.progress || []);
+              if (items.length > 0) {
+                const workers = items.map((r, idx) => ({
+                  index: typeof r.index === 'number' ? r.index : idx,
+                  id: r.id || r.name || `worker-${idx + 1}`,
+                  agent: r.agent || 'task',
+                  status: r.aborted ? 'aborted' : (r.status || (r.exitCode === 0 ? 'completed' : 'failed')),
+                  isolated: Boolean(r.worktree || r.branch || r.patchApplied || r.isolated),
+                  assignment: r.assignment || r.task || r.description || '',
+                  lastIntent: r.lastIntent || null,
+                  durationMs: typeof r.durationMs === 'number' ? r.durationMs : 0,
+                  output: typeof r.output === 'string' ? r.output.slice(0, 4000) : '',
+                  error: typeof r.error === 'string' ? r.error : '',
+                  worktree: r.branch || r.worktree || null,
+                  completionPercent: r.exitCode === 0 || r.status === 'completed' ? 100 : null,
+                }));
+                const completed = workers.filter((w) => w.status === 'completed').length;
+                const failed = workers.filter((w) => w.status === 'failed' || w.status === 'aborted').length;
+                const running = workers.filter((w) => w.status === 'running' || w.status === 'pending').length;
+                swarm = {
+                  title: String(matchTc.args?.context || matchTc.args?.task || 'Agent Swarm').split('\n')[0].trim().slice(0, 72),
+                  total: workers.length,
+                  running,
+                  completed,
+                  failed,
+                  isolatedCount: workers.filter((w) => w.isolated || w.worktree).length,
+                  workers,
+                };
+              }
+            }
             matchTc.result = isErr
-              ? { error: resultText || 'Tool execution failed.' }
+              ? { error: resultText || 'Tool execution failed.', ...(swarm ? { swarm } : {}) }
               : lowerTool === 'bash' || lowerTool === 'run_command'
-                ? { stdout: resultText }
-                : { path: matchTc.args?.path || matchTc.args?.file_path || undefined, content: resultText };
+                ? { stdout: resultText, ...(swarm ? { swarm } : {}) }
+                : {
+                    path: matchTc.args?.path || matchTc.args?.file_path || details?.path || undefined,
+                    content: resultText,
+                    ...(swarm ? { swarm } : {}),
+                  };
             if (Array.isArray(lastMsg.timeline)) {
               const tlItem = lastMsg.timeline.find((it) => it.kind === 'tool' && it.id === matchTc.id);
               if (tlItem) {
@@ -371,7 +422,10 @@ function parseCliSessionFile(filePath, mtimeMs) {
     }
   }
 
-  if (messages.length === 0) return null;
+  if (messages.length === 0) {
+    parsedSessionCache.set(filePath, { mtimeMs, size, session: null });
+    return null;
+  }
 
   const fallbackId = path.basename(filePath, '.jsonl').split('_').pop();
   const sessionId = headerId || fallbackId;
@@ -379,7 +433,7 @@ function parseCliSessionFile(filePath, mtimeMs) {
   const strippedExplicit = explicitTitle.replace(/^[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]+\s*/u, '').trim();
   const cleanTitle = strippedExplicit || firstUser.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 36) || 'Sesi Orion CLI';
 
-  return {
+  const session = {
     id: `cli-${sessionId}`,
     cliSessionId: sessionId,
     cliSessionFile: filePath,
@@ -392,6 +446,8 @@ function parseCliSessionFile(filePath, mtimeMs) {
     projectName: cwd ? path.basename(cwd) : null,
     messages,
   };
+  parsedSessionCache.set(filePath, { mtimeMs, size, session });
+  return session;
 }
 
 /**
@@ -399,10 +455,16 @@ function parseCliSessionFile(filePath, mtimeMs) {
  */
 export function getCliSessions(limit = 40) {
   const files = collectJsonlFiles(CLI_SESSIONS_DIR);
+  const activePaths = new Set(files.map((f) => f.filePath));
+  for (const cachedPath of parsedSessionCache.keys()) {
+    if (!activePaths.has(cachedPath)) {
+      parsedSessionCache.delete(cachedPath);
+    }
+  }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const parsed = [];
   for (const f of files.slice(0, Math.max(limit * 3, 120))) {
-    const sess = parseCliSessionFile(f.filePath, f.mtimeMs);
+    const sess = parseCliSessionFile(f.filePath, f.mtimeMs, f.size);
     if (sess) parsed.push(sess);
   }
   const supersededIds = new Set(parsed.map((s) => s.continuationOf).filter(Boolean));

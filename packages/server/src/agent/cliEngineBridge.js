@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import readline from 'readline';
 import { execSync, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -91,11 +92,13 @@ function stripModelEffortSuffix(modelId) {
 }
 
 function mapReasoningLevel(tier) {
-  const t = String(tier || 'medium').toLowerCase().trim();
+  if (tier === null || tier === undefined || tier === '') return null;
+  const t = String(tier).toLowerCase().trim();
+  if (!t) return null;
   if (t === 'min') return 'minimal';
   if (t === 'ultra') return 'xhigh';
   if (['off', 'auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(t)) return t;
-  return 'medium';
+  return null;
 }
 
 function resolveModelSelection(rawModel, customProvider) {
@@ -192,7 +195,7 @@ export function preparePromptPayload(message, attachments = []) {
   return { message: finalMessage, images };
 }
 
-function parseUnifiedDiff(diffText) {
+export function parseUnifiedDiff(diffText) {
   if (!diffText || typeof diffText !== 'string') return null;
   const rawLines = diffText.split(/\r?\n/);
   const hunks = [];
@@ -246,13 +249,18 @@ function extractToolText(resultObj) {
   }
 }
 
-function extractSwarmDetails(rawResult, args) {
+export function extractSwarmDetails(rawResult, args) {
   const details = rawResult?.details;
   const progressList = Array.isArray(details?.progress) ? details.progress : [];
   const resultsList = Array.isArray(details?.results) ? details.results : [];
+  const asyncJobs = Array.isArray(details?.jobs)
+    ? details.jobs
+    : Array.isArray(details?.async?.jobs)
+      ? details.async.jobs
+      : [];
   const argTasks = Array.isArray(args?.tasks) ? args.tasks : [];
 
-  if (progressList.length === 0 && resultsList.length === 0) return null;
+  if (progressList.length === 0 && resultsList.length === 0 && asyncJobs.length === 0) return null;
 
   const byId = new Map();
   const order = [];
@@ -269,6 +277,9 @@ function extractSwarmDetails(rawResult, args) {
         isolated: Boolean(fallback.isolated ?? taskArg.isolated ?? args?.isolated),
         assignment: fallback.assignment || taskArg.task || args?.task || '',
         currentTool: null,
+        currentToolArgs: null,
+        currentToolIntent: null,
+        recentTools: [],
         lastIntent: null,
         stage: null,
         completionPercent: null,
@@ -285,6 +296,17 @@ function extractSwarmDetails(rawResult, args) {
     return byId.get(key);
   };
 
+  asyncJobs.forEach((j, i) => {
+    if (!j || typeof j !== 'object') return;
+    const idx = typeof j.index === 'number' ? j.index : i;
+    const w = ensureWorker(idx, j.id || j.jobId || j.name, {
+      agent: j.agent,
+      assignment: j.description || j.task || j.label,
+      isolated: j.isolated,
+    });
+    w.status = j.status === 'completed' || j.status === 'failed' || j.status === 'aborted' ? j.status : 'running';
+  });
+
   progressList.forEach((p, i) => {
     if (!p || typeof p !== 'object') return;
     const idx = typeof p.index === 'number' ? p.index : i;
@@ -295,6 +317,19 @@ function extractSwarmDetails(rawResult, args) {
     });
     if (p.status) w.status = p.status;
     if (p.currentTool !== undefined) w.currentTool = p.currentTool;
+    if (p.currentToolArgs !== undefined) w.currentToolArgs = p.currentToolArgs;
+    if (p.currentToolIntent !== undefined) w.currentToolIntent = p.currentToolIntent;
+    if (Array.isArray(p.recentTools)) {
+      w.recentTools = p.recentTools.slice(-12).map((rt) => ({
+        tool: mapToolName(rt.tool),
+        rawTool: rt.tool,
+        args: rt.args || '',
+        intent: rt.intent || '',
+        isError: Boolean(rt.isError),
+        added: typeof rt.added === 'number' ? rt.added : undefined,
+        removed: typeof rt.removed === 'number' ? rt.removed : undefined,
+      }));
+    }
     if (p.lastIntent) w.lastIntent = p.lastIntent;
     if (p.stage) w.stage = p.stage;
     if (typeof p.completionPercent === 'number') w.completionPercent = p.completionPercent;
@@ -349,7 +384,8 @@ function formatToolResultForUi(mappedTool, rawResult, isError, args) {
   const diffStr = rawResult?.details?.diff;
   const parsedDiff = parseUnifiedDiff(diffStr);
   const filePath = args?.path || args?.file_path || rawResult?.details?.path || '';
-  const swarm = mappedTool === 'task' ? extractSwarmDetails(rawResult, args) : extractSwarmDetails(rawResult, args);
+  const isSwarmTool = mappedTool === 'task' || mappedTool === 'swarm' || mappedTool === 'workpool';
+  const swarm = isSwarmTool ? extractSwarmDetails(rawResult, args) : null;
 
   if (isError) {
     return {
@@ -433,7 +469,7 @@ class RpcSessionHandle {
       : process.cwd();
 
     this.closed = false;
-    const spawnArgs = [ENGINE_CLI_PATH, '--mode=rpc', '--cwd', cwd];
+    const spawnArgs = [ENGINE_CLI_PATH, '--mode=rpc-ui', '--cwd', cwd];
     if (this.resumeFile && fs.existsSync(this.resumeFile)) {
       spawnArgs.push('--resume', this.resumeFile);
     }
@@ -467,9 +503,10 @@ class RpcSessionHandle {
       removeHandleFromSessions(this);
     });
 
-    // Enable delta updates and structured ask dialogs
+    // Enable delta updates, structured ask dialogs, and live subagent lifecycle/progress streaming
     this.writeCommand({ id: 'init-filter', type: 'set_event_filter', events: null, messageUpdates: 'delta' }).catch(() => {});
     this.writeCommand({ id: 'init-ask', type: 'set_ask_dialog', enabled: true }).catch(() => {});
+    this.writeCommand({ id: 'init-subagents', type: 'set_subagent_subscription', level: 'progress' }).catch(() => {});
     this.touchIdleTimer();
   }
 
@@ -486,6 +523,10 @@ class RpcSessionHandle {
     if (this.activeTurn) {
       const turn = this.activeTurn;
       this.activeTurn = null;
+      if (turn.settleFallbackTimer) {
+        clearTimeout(turn.settleFallbackTimer);
+        turn.settleFallbackTimer = null;
+      }
       turn.reject(new Error(reason));
     }
     if (this.activeBtw) {
@@ -613,12 +654,29 @@ class RpcSessionHandle {
     const turn = this.activeTurn;
     if (!turn) return;
 
+    const completeUiTool = (toolCallId, selectedText, cancelled = false) => {
+      if (cancelled) {
+        turn.onEvent?.({ type: 'tool_call_rejected', toolCallId });
+      } else {
+        turn.onEvent?.({
+          type: 'tool_call_complete',
+          toolCallId,
+          tool: 'ask_user',
+          result: { selected: selectedText, message: `Dipilih: "${selectedText}"` },
+          isError: false,
+          durationMs: 1,
+          durationSec: '0.0',
+        });
+      }
+    };
+
     if (frame.method === 'notify') {
       return;
     }
 
     if (frame.method === 'cancel' && frame.targetId) {
       pendingUiRequests.delete(frame.targetId);
+      completeUiTool(frame.targetId, '', true);
       return;
     }
 
@@ -632,6 +690,7 @@ class RpcSessionHandle {
         const cancelled = typeof payload === 'object' ? Boolean(payload.cancelled) : !payload;
         if (cancelled || !chosen) {
           this.writeRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true });
+          completeUiTool(toolCallId, '', true);
           return;
         }
         const answers = frame.questions.map((q, idx) => {
@@ -648,6 +707,7 @@ class RpcSessionHandle {
           return { id: q.id, selectedOptions: fallbackOpt ? [fallbackOpt] : [] };
         });
         this.writeRaw({ type: 'extension_ui_response', id: frame.id, answers });
+        completeUiTool(toolCallId, chosen, false);
       });
 
       turn.onEvent?.({
@@ -667,7 +727,109 @@ class RpcSessionHandle {
       return;
     }
 
-    if (frame.method === 'select' || frame.method === 'confirm' || frame.method === 'input') {
+    if (frame.method === 'form' && typeof frame.html === 'string') {
+      const html = frame.html;
+      const stripTags = (s) =>
+        String(s || '')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&#39;/g, "'")
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const parseBlock = (blockHtml, fallbackIdx) => {
+        const legendMatch = blockHtml.match(/<legend[^>]*>([\s\S]*?)<\/legend>/i);
+        const headingMatch = blockHtml.match(/<(?:h[1-6]|p)[^>]*>([\s\S]*?)<\/(?:h[1-6]|p)>/i);
+        const nameMatch = blockHtml.match(/<(?:input|select|textarea|booldeck)[^>]*\bname\s*=\s*["']([^"']+)["']/i);
+        const controlName = nameMatch ? nameMatch[1] : `answer_${fallbackIdx + 1}`;
+        const optionEntries = [];
+
+        for (const m of blockHtml.matchAll(/<option([^>]*)>([\s\S]*?)<\/option>/gi)) {
+          const attrs = m[1] || '';
+          const valMatch = attrs.match(/\bvalue\s*=\s*["']([^"']*)["']/i);
+          const label = stripTags(m[2]);
+          const value = valMatch ? valMatch[1] : label;
+          if (label) optionEntries.push({ label, value });
+        }
+        if (optionEntries.length === 0) {
+          for (const m of blockHtml.matchAll(/<label[^>]*>([\s\S]*?)<\/label>/gi)) {
+            const inner = m[1] || '';
+            const inputMatch = inner.match(/<input[^>]*type\s*=\s*["'](?:radio|checkbox)["'][^>]*>/i);
+            if (!inputMatch) continue;
+            const valMatch = inputMatch[0].match(/\bvalue\s*=\s*["']([^"']*)["']/i);
+            const label = stripTags(inner);
+            const value = valMatch ? valMatch[1] : label;
+            if (label) optionEntries.push({ label, value });
+          }
+        }
+        if (optionEntries.length === 0) {
+          for (const m of blockHtml.matchAll(/<input[^>]*type\s*=\s*["'](?:radio|checkbox)["'][^>]*>/gi)) {
+            const valMatch = m[0].match(/\bvalue\s*=\s*["']([^"']*)["']/i);
+            const val = valMatch ? valMatch[1] : '';
+            if (val) optionEntries.push({ label: val, value: val });
+          }
+        }
+        const question = stripTags(legendMatch?.[1] || headingMatch?.[1] || '') || 'Konfirmasi pilihan dari Orion';
+        return { controlName, question, optionEntries, options: optionEntries.map((o) => o.label) };
+      };
+
+      const fieldsets = Array.from(html.matchAll(/<fieldset[^>]*>([\s\S]*?)<\/fieldset>/gi)).map((m) => m[1]);
+      const parsedBlocks = (fieldsets.length > 0 ? fieldsets : [html]).map((blk, i) => parseBlock(blk, i));
+      const collectedData = {};
+
+      const askStep = (stepIdx) => {
+        const blk = parsedBlocks[stepIdx];
+        const stepToolCallId = stepIdx === 0 ? frame.id : `${frame.id}-q${stepIdx + 1}`;
+        const prefix = parsedBlocks.length > 1 ? `(${stepIdx + 1}/${parsedBlocks.length}) ` : '';
+        const questionText = `${prefix}${blk.question}`;
+
+        pendingUiRequests.set(stepToolCallId, (payload) => {
+          const cancelled = typeof payload === 'object' ? Boolean(payload.cancelled) : payload === false;
+          const selected = typeof payload === 'object' ? payload.selected : (payload ? blk.options[0] : '');
+          if (cancelled) {
+            this.writeRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true });
+            completeUiTool(stepToolCallId, '', true);
+            return;
+          }
+          const matched = blk.optionEntries.find((o) => o.label === selected || o.value === selected);
+          collectedData[blk.controlName] = matched ? matched.value : String(selected || blk.optionEntries[0]?.value || '');
+          completeUiTool(stepToolCallId, selected || collectedData[blk.controlName], false);
+
+          if (stepIdx + 1 < parsedBlocks.length) {
+            askStep(stepIdx + 1);
+          } else {
+            this.writeRaw({
+              type: 'extension_ui_response',
+              id: frame.id,
+              data: collectedData,
+            });
+          }
+        });
+
+        turn.onEvent?.({
+          type: 'tool_call_start',
+          toolCallId: stepToolCallId,
+          tool: 'ask_user',
+          args: { question: questionText, options: blk.options },
+          needsApproval: true,
+          step: turn.step || 1,
+        });
+        turn.onEvent?.({
+          type: 'tool_call_waiting_choice',
+          toolCallId: stepToolCallId,
+          question: questionText,
+          options: blk.options,
+        });
+      };
+
+      askStep(0);
+      return;
+    }
+
+    if (frame.method === 'select' || frame.method === 'confirm' || frame.method === 'input' || frame.method === 'editor') {
       const toolCallId = frame.id;
       const options =
         frame.method === 'confirm'
@@ -685,13 +847,17 @@ class RpcSessionHandle {
             ? payload
             : !cancelled && !String(selected).toLowerCase().includes('tidak');
           this.writeRaw({ type: 'extension_ui_response', id: frame.id, confirmed });
+          completeUiTool(toolCallId, confirmed ? 'Ya, lanjutkan' : 'Tidak, batalkan', !confirmed);
           return;
         }
 
         if (cancelled) {
           this.writeRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true });
+          completeUiTool(toolCallId, '', true);
         } else {
-          this.writeRaw({ type: 'extension_ui_response', id: frame.id, value: String(selected || options[0] || '') });
+          const val = String(selected || options[0] || '');
+          this.writeRaw({ type: 'extension_ui_response', id: frame.id, value: val });
+          completeUiTool(toolCallId, val, false);
         }
       });
 
@@ -713,13 +879,217 @@ class RpcSessionHandle {
     }
   }
 
+  finalizeTurn(turn) {
+    if (!turn || turn.finalized) return;
+    turn.finalized = true;
+    if (turn.settleFallbackTimer) {
+      clearTimeout(turn.settleFallbackTimer);
+      turn.settleFallbackTimer = null;
+    }
+    if (turn.errorMessage && !turn.textBuffer) {
+      if (this.activeTurn === turn) this.activeTurn = null;
+      turn.reject(new Error(turn.errorMessage));
+      return;
+    }
+    const sessionMeta = {
+      cliSessionId: this.cliSessionId ? `cli-${this.cliSessionId}` : null,
+      cliSessionFile: this.cliSessionFile,
+    };
+    turn.onEvent?.({
+      type: 'agent_done',
+      finalResponse: turn.textBuffer,
+      steps: turn.step || 1,
+      ...sessionMeta,
+    });
+    if (this.activeTurn === turn) this.activeTurn = null;
+    turn.resolve({ finalResponse: turn.textBuffer, steps: turn.step || 1, ...sessionMeta });
+  }
+
+  buildLiveSwarmSnapshot(group, meta) {
+    const workers = Array.from(group.workers.values()).sort((a, b) => a.index - b.index || a.id.localeCompare(b.id));
+    const total = workers.length;
+    const completed = workers.filter((w) => w.status === 'completed').length;
+    const failed = workers.filter((w) => w.status === 'failed' || w.status === 'aborted').length;
+    const running = workers.filter((w) => w.status === 'running' || w.status === 'pending').length;
+    const rawTitle = String(meta?.args?.context || meta?.args?.task || group.title || 'Parallel Subagents')
+      .split('\n')[0]
+      .trim();
+    return {
+      title: rawTitle.length > 72 ? `${rawTitle.slice(0, 72)}…` : rawTitle,
+      total,
+      running,
+      completed,
+      failed,
+      isolatedCount: workers.filter((w) => w.isolated || w.worktree).length,
+      workers,
+    };
+  }
+
+  updateTurnSubagent(turn, kind, payload) {
+    if (!payload || typeof payload !== 'object') return;
+    const emit = (ev) => turn.onEvent?.(ev);
+    const prog = kind === 'progress' ? payload.progress : null;
+    const subId = kind === 'progress' ? prog?.id : payload.id;
+    if (!subId) return;
+
+    // Always consolidate all subagents in a turn into ONE single swarm card
+    if (!turn.primarySwarmToolCallId) {
+      let existingTaskId = null;
+      for (const [tcId, m] of turn.tools.entries()) {
+        if (m.tool === 'task' || m.tool === 'swarm' || m.tool === 'workpool') {
+          existingTaskId = tcId;
+          break;
+        }
+      }
+      turn.primarySwarmToolCallId = existingTaskId || payload.parentToolCallId || 'swarm-live';
+    }
+    const toolCallId = turn.primarySwarmToolCallId;
+
+    if (!turn.tools.has(toolCallId)) {
+      const syntheticMeta = {
+        tool: 'task',
+        args: { context: payload.description || payload.task || 'Subagents' },
+        startedAt: Date.now(),
+      };
+      turn.tools.set(toolCallId, syntheticMeta);
+      emit({
+        type: 'tool_call_start',
+        toolCallId,
+        tool: 'task',
+        args: syntheticMeta.args,
+        step: turn.step || 1,
+      });
+    }
+
+    turn.subagentToToolCall.set(subId, toolCallId);
+    if (!turn.subagentGroups.has(toolCallId)) {
+      turn.subagentGroups.set(toolCallId, { title: payload.description || payload.task || '', workers: new Map() });
+    }
+    const group = turn.subagentGroups.get(toolCallId);
+    const meta = turn.tools.get(toolCallId);
+    const existing = group.workers.get(subId);
+    const idx = typeof payload.index === 'number' ? payload.index : (existing?.index ?? group.workers.size);
+
+    const worker = existing || {
+      index: idx,
+      id: subId,
+      agent: payload.agent || prog?.agent || 'task',
+      status: 'running',
+      isolated: Boolean(meta?.args?.isolated || payload.detached),
+      assignment: payload.assignment || payload.task || payload.description || '',
+      currentTool: null,
+      currentToolArgs: null,
+      currentToolIntent: null,
+      recentTools: [],
+      lastIntent: null,
+      stage: null,
+      completionPercent: null,
+      streamingKind: 'thinking',
+      toolCount: 0,
+      durationMs: 0,
+      output: '',
+      error: '',
+      worktree: null,
+    };
+
+    if (kind === 'lifecycle') {
+      const mappedStatus = payload.status === 'started' ? 'running' : payload.status;
+      if (mappedStatus) worker.status = mappedStatus;
+      if (payload.agent) worker.agent = payload.agent;
+      if (payload.description && !worker.assignment) worker.assignment = payload.description;
+      if (worker.status === 'completed') {
+        worker.completionPercent = 100;
+        worker.currentTool = null;
+        worker.currentToolArgs = null;
+      }
+    } else if (kind === 'progress' && prog) {
+      if (prog.status) worker.status = prog.status;
+      if (payload.agent) worker.agent = payload.agent;
+      if (payload.assignment || payload.task || prog.description) {
+        worker.assignment = payload.assignment || payload.task || prog.description;
+      }
+      if (prog.currentTool !== undefined) worker.currentTool = prog.currentTool || null;
+      if (prog.currentToolArgs !== undefined) worker.currentToolArgs = prog.currentToolArgs || null;
+      if (prog.currentToolIntent !== undefined) worker.currentToolIntent = prog.currentToolIntent || null;
+      if (Array.isArray(prog.recentTools)) {
+        worker.recentTools = prog.recentTools.slice(-12).map((rt) => ({
+          tool: mapToolName(rt.tool),
+          rawTool: rt.tool,
+          args: rt.args || '',
+          intent: rt.intent || '',
+          isError: Boolean(rt.isError),
+          added: typeof rt.added === 'number' ? rt.added : undefined,
+          removed: typeof rt.removed === 'number' ? rt.removed : undefined,
+        }));
+      }
+      if (prog.lastIntent) worker.lastIntent = prog.lastIntent;
+      if (prog.stage) worker.stage = prog.stage;
+      if (typeof prog.completionPercent === 'number') worker.completionPercent = prog.completionPercent;
+      if (prog.streaming?.kind) {
+        worker.streamingKind = prog.streaming.kind;
+        if (prog.streaming.intent && !worker.lastIntent) worker.lastIntent = prog.streaming.intent;
+        if (prog.streaming.tool && !worker.currentTool) worker.currentTool = prog.streaming.tool;
+      }
+      if (typeof prog.toolCount === 'number') worker.toolCount = prog.toolCount;
+      if (typeof prog.durationMs === 'number') worker.durationMs = prog.durationMs;
+      if (prog.retryFailure?.errorMessage) worker.error = prog.retryFailure.errorMessage;
+      if (worker.status === 'completed') {
+        worker.completionPercent = 100;
+        worker.currentTool = null;
+        worker.currentToolArgs = null;
+      }
+    }
+
+    group.workers.set(subId, worker);
+    if (worker.status === 'running' || worker.status === 'pending') {
+      turn.activeSubagentIds.add(subId);
+      if (turn.settleFallbackTimer) {
+        clearTimeout(turn.settleFallbackTimer);
+        turn.settleFallbackTimer = null;
+      }
+    } else {
+      turn.activeSubagentIds.delete(subId);
+    }
+
+    const swarm = this.buildLiveSwarmSnapshot(group, meta);
+    const prevResult = meta?.lastResult || {};
+    const nextResult = { ...prevResult, swarm };
+    if (meta) meta.lastResult = nextResult;
+
+    emit({
+      type: 'tool_call_update',
+      toolCallId,
+      tool: meta?.tool || 'task',
+      result: nextResult,
+    });
+  }
+
   handleTurnFrame(frame, turn) {
     const emit = (ev) => turn.onEvent?.(ev);
 
     switch (frame.type) {
+      case 'agent_start': {
+        if (turn.settleFallbackTimer) {
+          clearTimeout(turn.settleFallbackTimer);
+          turn.settleFallbackTimer = null;
+        }
+        turn.ended = false;
+        if (turn.textBuffer.trim()) {
+          turn.needsParagraphBreak = true;
+        }
+        break;
+      }
       case 'turn_start': {
         turn.step += 1;
         emit({ type: 'agent_step', step: turn.step });
+        break;
+      }
+      case 'subagent_lifecycle': {
+        this.updateTurnSubagent(turn, 'lifecycle', frame.payload);
+        break;
+      }
+      case 'subagent_progress': {
+        this.updateTurnSubagent(turn, 'progress', frame.payload);
         break;
       }
       case 'message_update': {
@@ -741,8 +1111,15 @@ class RpcSessionHandle {
             durationMs,
           });
         } else if (ev.type === 'text_delta' && ev.delta) {
-          turn.textBuffer += ev.delta;
-          emit({ type: 'agent_chunk', step: turn.step || 1, chunk: ev.delta });
+          let chunk = ev.delta;
+          if (turn.needsParagraphBreak) {
+            turn.needsParagraphBreak = false;
+            if (!turn.textBuffer.endsWith('\n\n') && !chunk.startsWith('\n')) {
+              chunk = `\n\n${chunk}`;
+            }
+          }
+          turn.textBuffer += chunk;
+          emit({ type: 'agent_chunk', step: turn.step || 1, chunk });
         } else if (ev.type === 'error' && ev.error?.errorMessage) {
           turn.errorMessage = ev.error.errorMessage;
         }
@@ -750,25 +1127,45 @@ class RpcSessionHandle {
       }
       case 'tool_execution_start': {
         const mappedTool = mapToolName(frame.toolName);
+        const isSwarmTool = mappedTool === 'task' || mappedTool === 'swarm' || mappedTool === 'workpool';
+        const isWaitDuringSwarm = mappedTool === 'wait' && Boolean(turn.primarySwarmToolCallId);
         const toolMeta = {
           tool: mappedTool,
           args: frame.args || {},
           startedAt: Date.now(),
+          lastResult: null,
+          suppressed: false,
         };
+        if (isSwarmTool) {
+          if (!turn.primarySwarmToolCallId) {
+            turn.primarySwarmToolCallId = frame.toolCallId;
+          } else if (turn.primarySwarmToolCallId !== frame.toolCallId) {
+            toolMeta.suppressed = true;
+          }
+        } else if (isWaitDuringSwarm) {
+          toolMeta.suppressed = true;
+        }
         turn.tools.set(frame.toolCallId, toolMeta);
-        emit({
-          type: 'tool_call_start',
-          toolCallId: frame.toolCallId,
-          tool: mappedTool,
-          args: frame.args || {},
-          reason: frame.intent || undefined,
-          step: turn.step || 1,
-        });
+        if (!toolMeta.suppressed) {
+          emit({
+            type: 'tool_call_start',
+            toolCallId: frame.toolCallId,
+            tool: mappedTool,
+            args: frame.args || {},
+            reason: frame.intent || undefined,
+            step: turn.step || 1,
+          });
+        }
         break;
       }
       case 'tool_execution_update': {
         const meta = turn.tools.get(frame.toolCallId) || { tool: mapToolName(frame.toolName), args: frame.args || {}, startedAt: Date.now() };
+        if (meta.suppressed) break;
         const uiResult = formatToolResultForUi(meta.tool, frame.partialResult, false, meta.args);
+        if (!uiResult.swarm && turn.subagentGroups.has(frame.toolCallId)) {
+          uiResult.swarm = this.buildLiveSwarmSnapshot(turn.subagentGroups.get(frame.toolCallId), meta);
+        }
+        meta.lastResult = uiResult;
         emit({
           type: 'tool_call_update',
           toolCallId: frame.toolCallId,
@@ -779,9 +1176,14 @@ class RpcSessionHandle {
       }
       case 'tool_execution_end': {
         const meta = turn.tools.get(frame.toolCallId) || { tool: mapToolName(frame.toolName), args: {}, startedAt: Date.now() };
+        if (meta.suppressed) break;
         const durationMs = Math.max(1, Date.now() - meta.startedAt);
         const durationSec = (durationMs / 1000).toFixed(1);
         const uiResult = formatToolResultForUi(meta.tool, frame.result, Boolean(frame.isError), meta.args);
+        if (!uiResult.swarm && turn.subagentGroups.has(frame.toolCallId)) {
+          uiResult.swarm = this.buildLiveSwarmSnapshot(turn.subagentGroups.get(frame.toolCallId), meta);
+        }
+        meta.lastResult = uiResult;
         emit({
           type: 'tool_call_complete',
           toolCallId: frame.toolCallId,
@@ -796,41 +1198,47 @@ class RpcSessionHandle {
       case 'prompt_result': {
         if (frame.id && turn.promptId && frame.id !== turn.promptId) break;
         if (frame.status === 'error') {
+          if (turn.settleFallbackTimer) {
+            clearTimeout(turn.settleFallbackTimer);
+            turn.settleFallbackTimer = null;
+          }
           const msg = frame.error?.message || turn.errorMessage || 'Orion CLI Engine mengembalikan error.';
+          turn.finalized = true;
           this.activeTurn = null;
           turn.reject(new Error(msg));
-        } else if (frame.status === 'aborted' || !turn.ended) {
-          if (turn.ended || frame.status === 'aborted') {
-            this.activeTurn = null;
-            turn.resolve({
-              finalResponse: turn.textBuffer,
-              steps: turn.step || 1,
-              cliSessionId: this.cliSessionId ? `cli-${this.cliSessionId}` : null,
-              cliSessionFile: this.cliSessionFile,
-            });
+        } else if (frame.status === 'aborted') {
+          this.finalizeTurn(turn);
+        } else if (frame.sessionSettled === false) {
+          // Background subagents or async jobs are still running; keep SSE stream alive until session_settled.
+          turn.waitingForSessionSettled = true;
+          if (turn.settleFallbackTimer) {
+            clearTimeout(turn.settleFallbackTimer);
+            turn.settleFallbackTimer = null;
           }
+        } else if (frame.sessionSettled === true && turn.activeSubagentIds.size === 0) {
+          this.finalizeTurn(turn);
         }
         break;
       }
       case 'agent_end': {
         turn.ended = true;
-        if (turn.errorMessage && !turn.textBuffer) {
-          this.activeTurn = null;
-          turn.reject(new Error(turn.errorMessage));
+        if (turn.errorMessage && !turn.textBuffer && turn.activeSubagentIds.size === 0 && !turn.waitingForSessionSettled) {
+          this.finalizeTurn(turn);
           return;
         }
-        const sessionMeta = {
-          cliSessionId: this.cliSessionId ? `cli-${this.cliSessionId}` : null,
-          cliSessionFile: this.cliSessionFile,
-        };
-        emit({
-          type: 'agent_done',
-          finalResponse: turn.textBuffer,
-          steps: turn.step || 1,
-          ...sessionMeta,
-        });
-        this.activeTurn = null;
-        turn.resolve({ finalResponse: turn.textBuffer, steps: turn.step || 1, ...sessionMeta });
+        // Wait for prompt_result / session_settled so async subagents & follow-up wakeup turns keep streaming.
+        if (turn.activeSubagentIds.size === 0 && !turn.waitingForSessionSettled) {
+          if (turn.settleFallbackTimer) clearTimeout(turn.settleFallbackTimer);
+          turn.settleFallbackTimer = setTimeout(() => {
+            if (this.activeTurn === turn && !turn.waitingForSessionSettled && turn.activeSubagentIds.size === 0) {
+              this.finalizeTurn(turn);
+            }
+          }, 1500);
+        }
+        break;
+      }
+      case 'session_settled': {
+        this.finalizeTurn(turn);
         break;
       }
       default:
@@ -901,7 +1309,7 @@ class RpcSessionHandle {
       }
 
       const thinkingLevel = mapReasoningLevel(reasoningTier);
-      if (thinkingLevel !== this.lastThinkingLevel) {
+      if (thinkingLevel) {
         try {
           await this.writeCommand({ type: 'set_thinking_level', level: thinkingLevel }, 5000);
           this.lastThinkingLevel = thinkingLevel;
@@ -927,7 +1335,15 @@ class RpcSessionHandle {
           thoughtStartedAt: null,
           errorMessage: null,
           ended: false,
+          finalized: false,
+          waitingForSessionSettled: false,
+          needsParagraphBreak: false,
+          settleFallbackTimer: null,
           tools: new Map(),
+          primarySwarmToolCallId: null,
+          subagentGroups: new Map(),
+          subagentToToolCall: new Map(),
+          activeSubagentIds: new Set(),
           onEvent,
           resolve: (val) => {
             cleanupAbort();
@@ -1095,6 +1511,165 @@ export async function warmCliEngineSession({
   return true;
 }
 
+const btwTopicHandles = new Map(); // `${sessionId}::${topicId}::${effectiveRoot}` -> RpcSessionHandle
+const btwActiveRuns = new Map();   // `${sessionId}::${topicId}::${effectiveRoot}` -> { recordId, abort }
+
+function getBtwHistoryFile(sessionId = 'default', workspaceRoot = '') {
+  const dir = path.join(os.homedir(), '.orion-cli', 'btw-agentic');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {}
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${sessionId}::${workspaceRoot}`)
+    .digest('hex')
+    .slice(0, 16);
+  return path.join(dir, `${hash}.json`);
+}
+
+function readBtwHistoryRecords(sessionId, workspaceRoot) {
+  const file = getBtwHistoryFile(sessionId, workspaceRoot);
+  try {
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBtwHistoryRecords(sessionId, workspaceRoot, records) {
+  const file = getBtwHistoryFile(sessionId, workspaceRoot);
+  try {
+    fs.writeFileSync(file, JSON.stringify(records.slice(0, 40), null, 2), { mode: 0o600 });
+  } catch {}
+}
+
+function upsertBtwTurnTimeline(turn, event) {
+  if (!turn || !event || !event.type) return;
+  if (!Array.isArray(turn.timeline)) turn.timeline = [];
+  if (!Array.isArray(turn.toolCalls)) turn.toolCalls = [];
+
+  if (event.type === 'agent_thought_start') {
+    const id = `thought-${event.step || 1}`;
+    if (!turn.timeline.some((i) => i.id === id)) {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: '',
+        isStreaming: true,
+        startedAt: event.startedAt || Date.now(),
+      });
+    }
+  } else if (event.type === 'agent_thought_chunk') {
+    const id = `thought-${event.step || 1}`;
+    const existing = turn.timeline.find((i) => i.id === id);
+    if (existing) {
+      existing.thought = `${existing.thought || ''}${event.chunk || ''}`;
+      existing.isStreaming = true;
+    } else {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: event.chunk || '',
+        isStreaming: true,
+        startedAt: Date.now(),
+      });
+    }
+  } else if (event.type === 'agent_thought_done' || event.type === 'agent_thought') {
+    const id = `thought-${event.step || 1}`;
+    const existing = turn.timeline.find((i) => i.id === id);
+    if (existing) {
+      existing.thought = event.thought || event.content || existing.thought;
+      existing.isStreaming = false;
+      existing.durationMs = event.durationMs ?? (Date.now() - (existing.startedAt || Date.now()));
+    } else if ((event.thought || event.content || '').trim()) {
+      turn.timeline.push({
+        id,
+        kind: 'thought',
+        step: event.step || 1,
+        thought: event.thought || event.content || '',
+        isStreaming: false,
+        durationMs: event.durationMs ?? 0,
+      });
+    }
+  } else if (event.type === 'tool_call_start') {
+    const tc = {
+      id: event.toolCallId,
+      tool: event.tool,
+      args: event.args,
+      status: event.needsApproval ? 'waiting_approval' : 'running',
+      reason: event.reason,
+      step: event.step,
+    };
+    turn.toolCalls = [...turn.toolCalls.filter((t) => t.id !== tc.id), tc];
+    turn.timeline = [
+      ...turn.timeline.filter((i) => !(i.kind === 'tool' && i.id === tc.id)),
+      { id: tc.id, kind: 'tool', toolCall: tc },
+    ];
+  } else if (
+    event.type === 'tool_call_update' ||
+    event.type === 'tool_call_complete' ||
+    event.type === 'tool_call_waiting_choice' ||
+    event.type === 'tool_call_waiting_approval' ||
+    event.type === 'tool_call_running' ||
+    event.type === 'tool_call_rejected'
+  ) {
+    const patch = {};
+    if (event.type === 'tool_call_update') {
+      patch.result = event.result;
+      const swarm = event.result?.swarm;
+      if (swarm) {
+        patch.status = swarm.running > 0 ? 'running' : (swarm.failed > 0 && swarm.completed === 0 ? 'error' : 'completed');
+      }
+    } else if (event.type === 'tool_call_complete') {
+      const swarmStillRunning = event.result?.swarm?.running > 0;
+      patch.status = event.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed');
+      patch.result = event.result;
+      patch.durationMs = event.durationMs;
+      patch.durationSec = event.durationSec;
+      patch.summary = event.summary;
+    } else if (event.type === 'tool_call_waiting_choice') {
+      patch.status = 'waiting_choice';
+      patch.question = event.question;
+      patch.options = event.options;
+    } else if (event.type === 'tool_call_waiting_approval') {
+      patch.status = 'waiting_approval';
+      patch.reason = event.reason;
+    } else if (event.type === 'tool_call_running') {
+      patch.status = 'running';
+    } else if (event.type === 'tool_call_rejected') {
+      patch.status = 'rejected';
+    }
+
+    turn.toolCalls = turn.toolCalls.map((t) => (t.id === event.toolCallId ? { ...t, ...patch } : t));
+    turn.timeline = turn.timeline.map((i) =>
+      i.kind === 'tool' && i.id === event.toolCallId
+        ? { ...i, toolCall: { ...i.toolCall, ...patch } }
+        : i
+    );
+  } else if (event.type === 'text_delta' && event.delta) {
+    turn.answer = `${turn.answer || ''}${event.delta}`;
+  }
+}
+
+function getOrCreateBtwHandle({ sessionId = 'default', topicId, workspaceRoot, orionApiKey = null }) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const key = `btw::${sessionId}::${topicId}::${effectiveRoot}`;
+  let handle = btwTopicHandles.get(key);
+  if (handle && !handle.closed) return { handle, key, effectiveRoot };
+
+  const extraEnv = {};
+  if (orionApiKey && typeof orionApiKey === 'string' && orionApiKey.trim() && orionApiKey.trim() !== '__cli_managed__') {
+    extraEnv.ORION_API_KEY = orionApiKey.trim();
+  }
+  handle = new RpcSessionHandle(key, effectiveRoot, extraEnv, null);
+  btwTopicHandles.set(key, handle);
+  return { handle, key, effectiveRoot };
+}
+
 export async function runCliEngineBtw({
   sessionId = 'default',
   workspaceRoot,
@@ -1104,114 +1679,148 @@ export async function runCliEngineBtw({
   reasoningTier = 'medium',
   customProvider = null,
   orionApiKey = null,
+  mainContextSummary = '',
   signal,
   onEvent,
 }) {
   const trimmed = typeof question === 'string' ? question.trim() : '';
   if (!trimmed) throw new Error('Pertanyaan /btw tidak boleh kosong.');
 
-  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
-  handle.ensureStarted();
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const records = readBtwHistoryRecords(sessionId, effectiveRoot);
+  const existing = recordId ? records.find((r) => r.id === recordId) : null;
+  const topicId = existing?.id || `btw-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const now = Date.now();
 
-  if (!handle.cliSessionId || !handle.lastModelKey) {
-    try {
-      const stateResp = await handle.writeCommand({ type: 'get_state' }, 5000);
-      handle.seedStateFromResponse(stateResp?.data);
-    } catch {}
-  }
+  const newTurn = {
+    question: trimmed,
+    answer: '',
+    timeline: [],
+    toolCalls: [],
+    status: 'running',
+    createdAt: now,
+    updatedAt: now,
+  };
 
-  if (!handle.activeTurn && !handle.lastModelKey) {
-    const { provider, modelId } = resolveModelSelection(model, customProvider);
-    try {
-      await handle.writeCommand({ type: 'set_model', provider, modelId }, 8000);
-      handle.lastModelKey = `${provider}/${modelId}`;
-    } catch {}
-  }
-
-  if (handle.activeBtw) {
-    try {
-      await handle.writeCommand({ type: 'btw_cancel', ...(handle.activeBtw.recordId ? { recordId: handle.activeBtw.recordId } : {}) }, 3000);
-    } catch {}
-    handle.activeBtw = null;
-  }
-
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    let onAbort = null;
-    const cleanupAbort = () => {
-      if (signal && onAbort) {
-        signal.removeEventListener('abort', onAbort);
-      }
+  let record;
+  let isFirstTurnOfTopic = false;
+  if (existing) {
+    record = {
+      ...existing,
+      followUps: [...(existing.followUps || []), newTurn],
+      updatedAt: now,
     };
+  } else {
+    isFirstTurnOfTopic = true;
+    record = {
+      id: topicId,
+      leafId: null,
+      ...newTurn,
+      followUps: [],
+    };
+  }
 
-    const btwState = {
-      recordId: recordId || null,
-      onEvent,
-      resolve: (rec) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        resolve(rec);
+  const nextRecords = [record, ...records.filter((r) => r.id !== topicId)];
+  writeBtwHistoryRecords(sessionId, effectiveRoot, nextRecords);
+  onEvent?.({ type: 'btw_record', record });
+
+  const { handle: btwHandle, key: runKey } = getOrCreateBtwHandle({
+    sessionId,
+    topicId,
+    workspaceRoot: effectiveRoot,
+    orionApiKey,
+  });
+
+  const activeTurnRef = existing
+    ? record.followUps[record.followUps.length - 1]
+    : record;
+
+  // Build agentic prompt with optional main-session context on the first turn of this /btw thread
+  const trimmedCtx = typeof mainContextSummary === 'string' ? mainContextSummary.trim() : '';
+  const cliPrompt =
+    isFirstTurnOfTopic && trimmedCtx
+      ? `[Konteks Percakapan Sesi Utama]\n${trimmedCtx}\n\n[Tugas / Pertanyaan Sampingan (/btw)]\n${trimmed}`
+      : trimmed;
+
+  const runAbortController = new AbortController();
+  const onParentAbort = () => runAbortController.abort();
+  if (signal) {
+    if (signal.aborted) runAbortController.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  btwActiveRuns.set(runKey, { sessionId, topicId, effectiveRoot, abort: runAbortController });
+
+  try {
+    const result = await btwHandle.runTurn({
+      message: cliPrompt,
+      model,
+      reasoningTier,
+      customProvider,
+      signal: runAbortController.signal,
+      onEvent: (ev) => {
+        upsertBtwTurnTimeline(activeTurnRef, ev);
+        onEvent?.({ ...ev, recordId: topicId });
       },
-      reject: (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        reject(err);
-      },
-    };
-    handle.activeBtw = btwState;
+    });
 
-    onAbort = () => {
-      handle.writeCommand(
-        { type: 'btw_cancel', ...(btwState.recordId ? { recordId: btwState.recordId } : {}) },
-        3000,
-      ).catch(() => {});
-    };
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
+    activeTurnRef.answer = result?.finalResponse || activeTurnRef.answer || '';
+    activeTurnRef.status = 'complete';
+    activeTurnRef.updatedAt = Date.now();
+    // Mark any still-streaming thoughts as finished
+    if (Array.isArray(activeTurnRef.timeline)) {
+      activeTurnRef.timeline = activeTurnRef.timeline.map((item) =>
+        item.kind === 'thought' && item.isStreaming ? { ...item, isStreaming: false } : item
+      );
     }
 
-    const payload = { type: 'btw', question: trimmed };
-    if (recordId) payload.recordId = recordId;
-
-    handle.writeCommand(payload, 20000)
-      .then((resp) => {
-        const rec = resp?.data?.record;
-        if (rec?.id && !btwState.recordId) {
-          btwState.recordId = rec.id;
-        }
-      })
-      .catch((err) => {
-        if (handle.activeBtw === btwState) {
-          handle.activeBtw = null;
-        }
-        btwState.reject(err);
-      });
-  });
+    const latestList = readBtwHistoryRecords(sessionId, effectiveRoot);
+    writeBtwHistoryRecords(sessionId, effectiveRoot, [
+      record,
+      ...latestList.filter((r) => r.id !== topicId),
+    ]);
+    return record;
+  } catch (err) {
+    activeTurnRef.status = err?.name === 'AbortError' ? 'cancelled' : 'error';
+    if (err?.name !== 'AbortError') {
+      activeTurnRef.error = err?.message || 'Gagal menjalankan agen CLI pada /btw.';
+    }
+    activeTurnRef.updatedAt = Date.now();
+    const latestList = readBtwHistoryRecords(sessionId, effectiveRoot);
+    writeBtwHistoryRecords(sessionId, effectiveRoot, [
+      record,
+      ...latestList.filter((r) => r.id !== topicId),
+    ]);
+    throw err;
+  } finally {
+    btwActiveRuns.delete(runKey);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+  }
 }
 
 export async function cancelCliEngineBtw({ sessionId = 'default', workspaceRoot, recordId } = {}) {
   const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
-  const handle = findExistingHandle(sessionId, effectiveRoot, findCliSessionFile(sessionId));
-  if (!handle || handle.closed) return false;
-  try {
-    const resp = await handle.writeCommand({ type: 'btw_cancel', ...(recordId ? { recordId } : {}) }, 4000);
-    return Boolean(resp?.data?.cancelled);
-  } catch {
-    return false;
+  let cancelled = false;
+  for (const [runKey, entry] of btwActiveRuns.entries()) {
+    if (
+      entry.sessionId === sessionId &&
+      entry.effectiveRoot === effectiveRoot &&
+      (!recordId || entry.topicId === recordId)
+    ) {
+      entry.abort.abort();
+      btwActiveRuns.delete(runKey);
+      const handle = btwTopicHandles.get(runKey);
+      if (handle && !handle.closed) {
+        handle.writeCommand({ type: 'abort' }, 4000).catch(() => {});
+      }
+      cancelled = true;
+    }
   }
+  return cancelled;
 }
 
-export async function getCliEngineBtwHistory({ sessionId = 'default', workspaceRoot, orionApiKey = null } = {}) {
-  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
-  handle.ensureStarted();
-  const resp = await handle.writeCommand({ type: 'get_btw_history' }, 8000);
-  return Array.isArray(resp?.data?.records) ? resp.data.records : [];
+export async function getCliEngineBtwHistory({ sessionId = 'default', workspaceRoot } = {}) {
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  return readBtwHistoryRecords(sessionId, effectiveRoot);
 }
 
 export async function runCliEngineCommand({
@@ -1269,6 +1878,24 @@ export async function runCliEngineCommand({
     case 'commands':
       rpcPayload = { type: 'get_available_commands' };
       break;
+    case 'goal': {
+      const lower = trimmedArgs.toLowerCase();
+      if (!trimmedArgs || lower === 'status' || lower === 'get') {
+        rpcPayload = { type: 'goal', op: 'get' };
+      } else if (lower === 'pause') {
+        rpcPayload = { type: 'goal', op: 'pause' };
+      } else if (lower === 'resume') {
+        rpcPayload = { type: 'goal', op: 'resume' };
+      } else if (lower === 'drop' || lower === 'stop' || lower === 'cancel') {
+        rpcPayload = { type: 'goal', op: 'drop' };
+      } else {
+        rpcPayload = { type: 'goal', op: 'create', objective: trimmedArgs };
+      }
+      break;
+    }
+    case 'clear':
+      rpcPayload = { type: 'clear_context' };
+      break;
     default:
       throw new Error(`Perintah CLI /${cmd} belum didukung melalui RPC bridge.`);
   }
@@ -1296,9 +1923,175 @@ export async function runCliEngineCommand({
     message = 'Konteks percakapan berhasil dikompres.';
   } else if (cmd === 'fork') {
     message = 'Sesi berhasil digandakan (fork).';
+  } else if (cmd === 'clear') {
+    message = 'Konteks percakapan berhasil dibersihkan.';
+  } else if (cmd === 'goal') {
+    const op = rpcPayload.op;
+    if (op === 'create') message = `Goal dimulai: "${trimmedArgs}"`;
+    else if (op === 'pause') message = 'Goal dijeda.';
+    else if (op === 'resume') message = 'Goal dilanjutkan.';
+    else if (op === 'drop') message = 'Goal dibatalkan.';
+    else message = data?.objective ? `Goal aktif: ${data.objective} (${data.status || 'active'})` : 'Tidak ada goal aktif.';
   }
 
   return { success: true, command: cmd, data, message };
+}
+
+export async function steerCliEngineSession({
+  sessionId = 'default',
+  workspaceRoot,
+  message,
+  mode = 'steer',
+  orionApiKey = null,
+} = {}) {
+  const trimmed = typeof message === 'string' ? message.trim() : '';
+  if (!trimmed) throw new Error('Pesan steer/follow-up wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const type = mode === 'follow_up' ? 'follow_up' : 'steer';
+  const resp = await handle.writeCommand({ type, message: trimmed }, 10000);
+  return { success: true, mode: type, data: resp?.data || null };
+}
+
+export async function manageCliEngineQueue({
+  sessionId = 'default',
+  workspaceRoot,
+  action,
+  index = 0,
+  message = null,
+  queue = null,
+  orionApiKey = null,
+} = {}) {
+  if (action !== 'promote' && action !== 'remove') {
+    throw new Error('Action antrean harus "promote" atau "remove".');
+  }
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+
+  let targetMessage = typeof message === 'string' && message.length > 0 ? message : null;
+  let targetQueue = queue === 'steering' || queue === 'followUp' ? queue : null;
+
+  if (!targetMessage || (action === 'remove' && !targetQueue)) {
+    const stateResp = await handle.writeCommand({ type: 'get_state' }, 5000);
+    const qm = stateResp?.data?.queuedMessages || {};
+    const steering = Array.isArray(qm.steering) ? qm.steering : [];
+    const followUp = Array.isArray(qm.followUp) ? qm.followUp : [];
+    const idx = Number.isInteger(index) && index >= 0 ? index : 0;
+
+    if (action === 'promote') {
+      targetMessage = targetMessage || (targetQueue === 'steering' ? steering[idx] : followUp[idx]) || steering[idx] || null;
+    } else if (targetMessage) {
+      targetQueue = steering.includes(targetMessage) ? 'steering' : 'followUp';
+    } else if (targetQueue === 'steering') {
+      targetMessage = steering[idx] ?? null;
+    } else if (targetQueue === 'followUp') {
+      targetMessage = followUp[idx] ?? null;
+    } else if (idx < steering.length) {
+      targetQueue = 'steering';
+      targetMessage = steering[idx];
+    } else if (idx - steering.length < followUp.length) {
+      targetQueue = 'followUp';
+      targetMessage = followUp[idx - steering.length];
+    }
+  }
+
+  if (typeof targetMessage !== 'string') {
+    throw new Error('Pesan antrean tidak ditemukan pada indeks tersebut.');
+  }
+
+  const rpcPayload = action === 'promote'
+    ? { type: 'promote_queued_message', message: targetMessage }
+    : { type: 'remove_queued_message', message: targetMessage, queue: targetQueue || 'followUp' };
+
+  const resp = await handle.writeCommand(rpcPayload, 10000);
+  return { success: true, action, data: resp?.data || null };
+}
+
+export async function getCliEngineState({
+  sessionId = 'default',
+  workspaceRoot,
+} = {}) {
+  const available = isCliEngineAvailable();
+  if (!available) {
+    return { available: false, active: false, state: null };
+  }
+  const effectiveRoot = (workspaceRoot && String(workspaceRoot).trim()) || process.cwd();
+  const resumeFile = findCliSessionFile(sessionId);
+  const handle = findExistingHandle(sessionId, effectiveRoot, resumeFile);
+
+  if (!handle || handle.closed || !handle.child || handle.child.killed || handle.child.exitCode !== null) {
+    return { available: true, active: false, state: null };
+  }
+
+  const [stateRes, statsRes] = await Promise.allSettled([
+    handle.writeCommand({ type: 'get_state' }, 5000),
+    handle.writeCommand({ type: 'get_session_stats' }, 5000),
+  ]);
+
+  const s = stateRes.status === 'fulfilled' ? stateRes.value?.data || null : null;
+  const stats = statsRes.status === 'fulfilled' ? statsRes.value?.data || null : null;
+
+  const ctx = s?.contextUsage || {};
+  const contextTokens = typeof ctx.tokens === 'number' ? ctx.tokens : null;
+  const contextWindow = typeof ctx.contextWindow === 'number' ? ctx.contextWindow : null;
+  const contextPercent = typeof ctx.percent === 'number'
+    ? ctx.percent
+    : (contextTokens !== null && contextWindow > 0 ? Math.round((contextTokens / contextWindow) * 1000) / 10 : null);
+
+  const tokens = stats?.tokens || {};
+  const totalTokens = typeof tokens.total === 'number'
+    ? tokens.total
+    : (typeof tokens.input === 'number' || typeof tokens.output === 'number'
+      ? (tokens.input || 0) + (tokens.output || 0)
+      : null);
+  const cost = typeof stats?.cost === 'number' ? stats.cost : null;
+
+  return {
+    available: true,
+    active: true,
+    state: {
+      isStreaming: Boolean(s?.isStreaming || handle.activeTurn),
+      thinkingLevel: s?.thinkingLevel ?? handle.lastThinkingLevel ?? null,
+      contextTokens,
+      contextWindow,
+      contextPercent,
+      totalTokens,
+      cost,
+      queuedMessages: s?.queuedMessages || { steering: [], followUp: [] },
+      goal: s?.goal ?? null,
+    },
+  };
+}
+
+export async function steerCliSubagent({
+  sessionId = 'default',
+  workspaceRoot,
+  agentId,
+  message,
+  orionApiKey = null,
+} = {}) {
+  const subagentId = typeof agentId === 'string' ? agentId.trim() : '';
+  const trimmed = typeof message === 'string' ? message.trim() : '';
+  if (!subagentId) throw new Error('agentId wajib diisi.');
+  if (!trimmed) throw new Error('message wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const resp = await handle.writeCommand({ type: 'steer_subagent', subagentId, message: trimmed }, 10000);
+  return { success: true, data: resp?.data || null };
+}
+
+export async function cancelCliSubagent({
+  sessionId = 'default',
+  workspaceRoot,
+  agentId,
+  orionApiKey = null,
+} = {}) {
+  const subagentId = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!subagentId) throw new Error('agentId wajib diisi.');
+  const handle = getOrCreateHandle({ sessionId, workspaceRoot, orionApiKey });
+  handle.ensureStarted();
+  const resp = await handle.writeCommand({ type: 'cancel_subagent', subagentId }, 10000);
+  return { success: true, data: resp?.data || null };
 }
 
 export async function probeCliEngineRpc(workspaceRoot = process.cwd()) {

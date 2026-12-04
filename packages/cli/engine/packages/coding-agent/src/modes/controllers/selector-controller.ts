@@ -2139,7 +2139,7 @@ export class SelectorController {
 						// someone else.
 						const claim = new FileSessionStorage().claimSession(session.id, session.path);
 						if (!claim) {
-							throw new Error("Failed to rename session: it is currently in use by another omp process");
+							throw new Error("Failed to rename session: it is currently in use by another Orion process");
 						}
 						try {
 							const renamed = await this.ctx.sessionManager.setSessionName(title, "user");

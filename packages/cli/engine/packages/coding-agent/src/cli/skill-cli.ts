@@ -47,7 +47,7 @@ export interface SkillCommandArgs extends SkillInvocation {
 	action: SkillAction;
 }
 
-export const SKILL_USAGE = `Usage: omp skill <action> [...]
+export const SKILL_USAGE = `Usage: orion skill <action> [...]
 
 Install and discover:
   install [@scope/name[@range]...] [-g] [--yes]   Install skills (no specs: install from skills.json)
@@ -242,7 +242,7 @@ async function handlePublish(cmd: SkillInvocation): Promise<number> {
 				);
 			} catch (error) {
 				if (error instanceof SkillshareError && error.status === 409) {
-					throw new Error(`${error.message} (versions are immutable; bump with \`omp skill version patch\`)`);
+					throw new Error(`${error.message} (versions are immutable; bump with \`orion skill version patch\`)`);
 				}
 				throw error;
 			}
@@ -254,7 +254,7 @@ async function handlePublish(cmd: SkillInvocation): Promise<number> {
 
 async function handleVersion(cmd: SkillInvocation): Promise<number> {
 	const kind = cmd.args[0];
-	if (!kind) throw new CliUsageError("usage: omp skill version <patch|minor|major|x.y.z> [dir]");
+	if (!kind) throw new CliUsageError("usage: orion skill version <patch|minor|major|x.y.z> [dir]");
 	const version = await bumpVersion(path.resolve(cmd.cwd, cmd.args[1] ?? "."), kind);
 	process.stdout.write(`v${version}\n`);
 	return 0;
@@ -263,7 +263,7 @@ async function handleVersion(cmd: SkillInvocation): Promise<number> {
 async function handleTag(cmd: SkillInvocation): Promise<number> {
 	const [first, second, third] = cmd.args;
 	if (first === "rm" || first === "remove") {
-		const usage = "usage: omp skill tag rm <@scope/name> <tag>";
+		const usage = "usage: orion skill tag rm <@scope/name> <tag>";
 		const spec = specOrThrow(second, usage);
 		if (!third) throw new CliUsageError(usage);
 		if (third === "latest") throw new CliUsageError("the latest tag cannot be removed; point it elsewhere instead");
@@ -271,7 +271,7 @@ async function handleTag(cmd: SkillInvocation): Promise<number> {
 		process.stdout.write(`- ${third}: @${spec.scope}/${spec.name}\n`);
 		return 0;
 	}
-	const usage = "usage: omp skill tag <@scope/name@version> <tag>";
+	const usage = "usage: orion skill tag <@scope/name@version> <tag>";
 	const spec = specOrThrow(first, usage);
 	const version = exactVersionOrThrow(spec, usage);
 	if (!second) throw new CliUsageError(usage);
@@ -284,7 +284,7 @@ async function handleTag(cmd: SkillInvocation): Promise<number> {
 }
 
 async function handleYank(cmd: SkillInvocation): Promise<number> {
-	const usage = "usage: omp skill yank <@scope/name@version> [--undo]";
+	const usage = "usage: orion skill yank <@scope/name@version> [--undo]";
 	const spec = specOrThrow(cmd.args[0], usage);
 	const version = exactVersionOrThrow(spec, usage);
 	const yanked = !cmd.flags.undo;
@@ -294,7 +294,7 @@ async function handleYank(cmd: SkillInvocation): Promise<number> {
 }
 
 async function handleDeprecate(cmd: SkillInvocation): Promise<number> {
-	const usage = "usage: omp skill deprecate <@scope/name[@range]> <message|--undo>";
+	const usage = "usage: orion skill deprecate <@scope/name[@range]> <message|--undo>";
 	const spec = specOrThrow(cmd.args[0], usage);
 	const text = cmd.args.slice(1).join(" ").trim();
 	if (cmd.flags.undo && text) throw new CliUsageError(`pass a message or --undo, not both; ${usage}`);
@@ -325,7 +325,7 @@ async function handleDeprecate(cmd: SkillInvocation): Promise<number> {
 }
 
 async function handleOwner(cmd: SkillInvocation): Promise<number> {
-	const usage = "usage: omp skill owner add|rm <@scope/name> <username>";
+	const usage = "usage: orion skill owner add|rm <@scope/name> <username>";
 	const [op, rawSpec, username] = cmd.args;
 	if (op !== "add" && op !== "rm" && op !== "remove") throw new CliUsageError(usage);
 	const spec = specOrThrow(rawSpec, usage);
@@ -344,7 +344,7 @@ async function handleOwner(cmd: SkillInvocation): Promise<number> {
 }
 
 async function createToken(cmd: SkillInvocation): Promise<number> {
-	const usage = "usage: omp skill token create <name> [--package @scope/name]... [--expires days]";
+	const usage = "usage: orion skill token create <name> [--package @scope/name]... [--expires days]";
 	const name = cmd.args.slice(1).join(" ").trim();
 	if (!name) throw new CliUsageError(usage);
 	const packages = (cmd.flags.package ?? []).map(raw => {
@@ -389,17 +389,17 @@ async function handleToken(cmd: SkillInvocation): Promise<number> {
 	if (op === "ls" || op === "list") return listTokens(cmd);
 	if (op === "revoke" || op === "rm") {
 		const id = cmd.args[1];
-		if (!id) throw new CliUsageError("usage: omp skill token revoke <id>");
+		if (!id) throw new CliUsageError("usage: orion skill token revoke <id>");
 		await withClient(cmd, client => client.revokeToken(id));
 		process.stdout.write(`revoked ${id}\n`);
 		return 0;
 	}
-	throw new CliUsageError("usage: omp skill token create|ls|revoke");
+	throw new CliUsageError("usage: orion skill token create|ls|revoke");
 }
 
 async function handleImport(cmd: SkillInvocation): Promise<number> {
 	const file = cmd.args[0];
-	if (!file) throw new CliUsageError("usage: omp skill import <file.skill>");
+	if (!file) throw new CliUsageError("usage: orion skill import <file.skill>");
 	const resolved = path.resolve(cmd.cwd, file);
 	let zip: Uint8Array;
 	try {
@@ -431,18 +431,18 @@ const HANDLERS = {
 	update: ({ args, flags, cwd }) =>
 		updateSkills({ names: args, global: flags.global === true, yes: flags.yes === true, cwd }),
 	uninstall: async ({ args, flags, cwd }) => {
-		if (args.length === 0) throw new CliUsageError("usage: omp skill uninstall <name...> [-g]");
+		if (args.length === 0) throw new CliUsageError("usage: orion skill uninstall <name...> [-g]");
 		return uninstallSkills({ names: args, global: flags.global === true, cwd });
 	},
 	search: async ({ args, flags }) =>
 		searchSkills({
-			query: requireArg(args.join(" ").trim(), "usage: omp skill search <query>"),
+			query: requireArg(args.join(" ").trim(), "usage: orion skill search <query>"),
 			sort: flags.sort ?? "relevance",
 			json: flags.json === true,
 		}),
 	info: async ({ args, flags }) =>
 		showSkillInfo({
-			spec: requireArg(args[0], "usage: omp skill info <@scope/name[@version]>"),
+			spec: requireArg(args[0], "usage: orion skill info <@scope/name[@version]>"),
 			json: flags.json === true,
 		}),
 	list: ({ args, cwd, flags }) => handleSkillList(args, cwd, flags.json === true),

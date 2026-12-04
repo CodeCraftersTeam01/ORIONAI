@@ -43,7 +43,7 @@ export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Pro
 async function runSync(): Promise<void> {
 	const results = await syncRelayInstalls();
 	if (results.length === 0) {
-		console.log("No omp extension directories registered. Use `omp browser-relay install` to register one.");
+		console.log("No Orion extension directories registered. Use `orion browser-relay install` to register one.");
 		return;
 	}
 	let failed = false;
@@ -61,7 +61,7 @@ async function runSync(): Promise<void> {
 async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	const dir = await installRelayExtension(args.dir ?? defaultRelayExtensionDir());
 	await registerRelayNativeHost(await registeredRelayExtensionIds());
-	console.log(`Installed the omp extension to ${dir}`);
+	console.log(`Installed the Orion extension to ${dir}`);
 	const extensionId = extensionIdForPath(dir);
 	const profiles = await findUnpackedInstalls(extensionId);
 
@@ -105,7 +105,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	}
 	if (loaded.length > 0) {
 		console.log("");
-		console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
+		console.log("Optional: `orion config set browser.relay true` makes the browser tool drive this Chrome by default.");
 		return;
 	}
 	const developerMode = profiles.some(profile => profile.developerMode);
@@ -115,7 +115,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 		`  open chrome://extensions${developerMode ? "" : ", turn on Developer mode"}, click "Load unpacked" and pick ${dir}`,
 	);
 	console.log(
-		"From then on omp updates and reloads it by itself. Its toolbar badge shows 'on' while its native host serves the relay.",
+		"From then on Orion updates and reloads it by itself. Its toolbar badge shows 'on' while its native host serves the relay.",
 	);
-	console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
+	console.log("Optional: `orion config set browser.relay true` makes the browser tool drive this Chrome by default.");
 }

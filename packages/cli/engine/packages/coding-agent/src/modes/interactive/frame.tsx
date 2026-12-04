@@ -210,7 +210,11 @@ export class AppFrame {
 			const motion = TRANSCRIPT_SELECTION_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
 			return motion !== undefined && (this.shell.host?.extendSelection(motion) ?? false);
 		});
-		this.welcome = new WelcomeModel(options.version, { intro: options.intro === true });
+		this.welcome = new WelcomeModel(options.version, {
+			intro: options.intro === true,
+			interactive: () =>
+				!this.shell.native() && (this.screen() === "fullscreen" || this.shell.transcript.length <= 3),
+		});
 		const todo = new TodoHudModel();
 		const status = new StatusHudModel(todo);
 		this.hud = {
@@ -512,6 +516,22 @@ export class AppFrame {
 								action: (action: string) => actionKey(action as Keybinding) || undefined,
 							})}
 							introStart={this.welcome.introStart}
+							mascot={() => {
+								const live = this.welcome.live();
+								const poke = this.welcome.pokeMood();
+								if (poke) return { mood: poke, animate: live };
+								if (this.hud.status.occupied()) return { mood: "thinking", animate: live };
+								const draft = this.composer.text();
+								if (draft.length > 0) {
+									if (draft.trimStart().startsWith("/")) {
+										return { mood: "command", animate: live };
+									}
+									const gaze = draft.length < 14 ? "down-left" : draft.length < 36 ? "down-center" : "down-right";
+									return { mood: "typing", gaze, animate: live };
+								}
+								return { mood: "idle", animate: live };
+							}}
+							onPoke={() => this.welcome.poke()}
 						/>
 						<spacer size="sm" />
 					</col>

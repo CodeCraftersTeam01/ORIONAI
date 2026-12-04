@@ -205,7 +205,7 @@ function PredictPage(props: {
 	const head = (
 		<row key="head" role="omp.app.head" justify="between" align="center">
 			<row role="omp.app.where" gap="sm" align="center">
-				<text text="omp predict" role="omp.app.title" />
+				<text text="orion predict" role="omp.app.title" />
 				<text
 					spans={[{ s: "muted", t: `${page.lanes.length} engines · comparison typing never teaches them` }]}
 					truncate="end"

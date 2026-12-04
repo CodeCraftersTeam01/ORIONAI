@@ -118,8 +118,14 @@ function paintWelcome(node: UiNode, cx: PaintContext): Block {
 	const room = width - 2;
 	if (!look || room < 4) return EMPTY_BLOCK;
 	const depth = theme.depth;
-	const elapsed = look.introStart === null ? INTRO_MS : cx.reduceMotion ? INTRO_MS : cx.now(true) - look.introStart;
-	const logo = introLogo(Math.max(0, elapsed) / INTRO_MS, depth);
+	const animateMascot = look.mascot?.animate === true && !cx.reduceMotion;
+	const introActive = look.introStart !== null && !cx.reduceMotion;
+	const clockNow = introActive || animateMascot ? cx.now(true) : undefined;
+	const elapsed = introActive && clockNow !== undefined ? clockNow - look.introStart! : INTRO_MS;
+	const mascotState = look.mascot
+		? { mood: look.mascot.mood, gaze: look.mascot.gaze, now: clockNow }
+		: undefined;
+	const logo = introLogo(Math.max(0, elapsed) / INTRO_MS, depth, mascotState);
 	const versionTag = theme.style("dim", `v${look.version}`);
 	const minPanelWidth = LOGO_WIDTH + LOCKUP_GAP + WORDMARK_WIDTH + 6;
 

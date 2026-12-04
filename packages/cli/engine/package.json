@@ -1,9 +1,8 @@
 {
-	"name": "omp",
+	"name": "orion-engine",
 	"private": true,
-	"homepage": "https://omp.sh",
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": { "name": "Orion AI" },
 	"workspaces": {
 		"packages": [
 			"packages/*"

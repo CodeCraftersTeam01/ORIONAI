@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Menu,
   Download,
@@ -41,11 +41,49 @@ import {
   Search,
   Clock,
   PanelRight,
+  FileDiff,
+  MessageSquarePlus,
+  Zap,
+  GitFork,
+  ArrowRightLeft,
+  Minimize2,
+  Target,
+  Pause,
+  Play,
 } from 'lucide-react';
 import AuroraBackground from './components/AuroraBackground';
 import OrionLogo from './components/OrionLogo';
 import LoginPage from './components/LoginPage';
-import SideQuestionPane from './components/SideQuestionPane';
+import WorkspaceSidePane from './components/WorkspaceSidePane';
+import ErrorBoundary from './components/ErrorBoundary';
+import MaxPixelWaveOverlay from './components/MaxPixelWaveOverlay';
+
+function persistSessionsLightweight(sessionsList) {
+  if (!Array.isArray(sessionsList)) return;
+  try {
+    const compact = sessionsList.slice(0, 15).map((s) => ({
+      id: s.id,
+      title: s.title,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      projectPath: s.projectPath || null,
+      projectName: s.projectName || null,
+      source: s.source,
+      messages: (s.messages || []).slice(-20).map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: typeof m.content === 'string' ? m.content.slice(0, 4000) : '',
+        timestamp: m.timestamp,
+        model: m.model,
+        aborted: m.aborted,
+        workDurationMs: m.workDurationMs,
+      })),
+    }));
+    localStorage.setItem('orion_chat_sessions', JSON.stringify(compact));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 function GithubIcon({ size = 15, className = '' }) {
   return (
@@ -119,6 +157,36 @@ function ViewLoadingFallback() {
   );
 }
 
+function formatWorkedDuration(msg) {
+  let ms = Number(msg?.workDurationMs) || 0;
+  if (!ms) {
+    const tl = Array.isArray(msg?.timeline) ? msg.timeline : [];
+    for (const item of tl) {
+      if (item?.kind === 'thought' && Number(item.durationMs) > 0) ms += Number(item.durationMs);
+      if (item?.kind === 'tool' && Number(item.toolCall?.durationMs) > 0) ms += Number(item.toolCall.durationMs);
+    }
+    if (!ms && Array.isArray(msg?.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (Number(tc?.durationMs) > 0) ms += Number(tc.durationMs);
+      }
+    }
+  }
+  if (ms >= 60000) {
+    const mins = Math.max(1, Math.round(ms / 60000));
+    return `Worked for ${mins}m`;
+  }
+  if (ms >= 1000) {
+    const secs = Math.max(1, Math.round(ms / 1000));
+    return `Worked for ${secs}s`;
+  }
+  const steps = Array.isArray(msg?.timeline)
+    ? msg.timeline.filter((i) => i.kind === 'tool' || i.kind === 'thought').length
+    : Array.isArray(msg?.toolCalls)
+    ? msg.toolCalls.length
+    : 0;
+  return steps > 0 ? `Worked for ${steps} steps` : 'Worked for <1s';
+}
+
 function formatUserFacingError(errMessage) {
   if (!errMessage) {
     return '⚠️ **Gagal Terhubung ke Server AI**\n\nServer AI saat ini sedang tidak dapat dijangkau. Silakan periksa koneksi Anda dan coba lagi.';
@@ -126,7 +194,21 @@ function formatUserFacingError(errMessage) {
 
   const msg = errMessage.toLowerCase();
 
-  // 1. API Key specific issues
+  // 1. Quota / Budget / Credit exhausted (check before API Key so messages like "Daily API Key budget exceeded" aren't misclassified)
+  if (
+    /insufficient_quota|daily_budget_exceeded|budget\s*exceeded|quota|kuota|insufficient\s*(balance|credit|fund|quota)|credit\s*(exhausted|exceeded|limit|low)|billing|saldo\s*habis|usage\s*limit|spending\s*limit|\b402\b/i.test(
+      errMessage
+    )
+  ) {
+    return `⚠️ **Kuota / Batas Anggaran AI Habis**\n\nKuota atau batas pemakaian API untuk akun/model ini telah habis. Silakan tunggu hingga jadwal reset atau periksa paket/billing Anda.\n\nDetail: \`${errMessage}\``;
+  }
+
+  // 2. Generic Rate limiting (429 without quota/budget keywords)
+  if (/\b429\b|rate\s*limit|too\s*many\s*requests/i.test(errMessage)) {
+    return `⚠️ **Batas Permintaan Tercapai (Rate Limit)**\n\nTerlalu banyak permintaan dalam waktu singkat. Silakan tunggu beberapa saat sebelum mencoba lagi.\n\nDetail: \`${errMessage}\``;
+  }
+
+  // 3. API Key / Auth specific issues
   if (
     msg.includes('api key') ||
     msg.includes('apikey') ||
@@ -139,11 +221,11 @@ function formatUserFacingError(errMessage) {
     return `⚠️ **API Key Belum Diisi / Tidak Valid**\n\n${
       errMessage.includes('⚠️')
         ? errMessage
-        : 'API Key untuk model ini belum dimasukkan atau tidak valid. Silakan buka menu **Provider** dan periksa kembali API Key Anda.'
+        : `API Key untuk model ini belum dimasukkan atau tidak valid. Silakan buka menu **Provider** dan periksa kembali API Key Anda.\n\nDetail: \`${errMessage}\``
     }`;
   }
 
-  // 2. Server connectivity / 502 / Offline / Load failed
+  // 4. Server connectivity / 502 / Offline / Load failed
   if (
     msg.includes('load failed') ||
     msg.includes('failed to fetch') ||
@@ -157,12 +239,7 @@ function formatUserFacingError(errMessage) {
     return '⚠️ **Server AI Tidak Dapat Dihubungi**\n\nServer penyedia model AI saat ini sedang offline atau tidak dapat dijangkau. Silakan periksa koneksi internet Anda atau coba beberapa saat lagi.';
   }
 
-  // 3. Rate limiting / Kuota
-  if (msg.includes('429') || msg.includes('rate limit') || msg.includes('quota')) {
-    return '⚠️ **Batas Permintaan Tercapai (Rate Limit)**\n\nTerlalu banyak permintaan dalam waktu singkat atau kuota habis. Silakan tunggu beberapa saat sebelum mencoba lagi.';
-  }
-
-// 4. Default clean error message
+  // 5. Default clean error message
   return `⚠️ **Terjadi Kendala Layanan**\n\n${errMessage}`;
 }
 
@@ -465,6 +542,11 @@ export default function App() {
   });
 
   const [activeSessionId, setActiveSessionId] = useState(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const urlSession = sp.get('session');
+      if (urlSession && urlSession.trim()) return urlSession.trim();
+    } catch {}
     return sessions[0]?.id || 'session-default';
   });
 
@@ -473,10 +555,51 @@ export default function App() {
   const [attachments, setAttachments] = useState([]);
   const [previewImage, setPreviewImage] = useState(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef(isGenerating);
+  isGeneratingRef.current = isGenerating;
   const [queuedMessages, setQueuedMessages] = useState([]);
+  const [agentState, setAgentState] = useState(null);
+  const [isEngineMenuOpen, setIsEngineMenuOpen] = useState(false);
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [goalInput, setGoalInput] = useState('');
+  const engineMenuRef = useRef(null);
   const skipAutoQueueRef = useRef(false);
   const forceDispatchNextRef = useRef(null);
   const [isSideQuestionOpen, setIsSideQuestionOpen] = useState(false);
+  const [rightPaneTabRequest, setRightPaneTabRequest] = useState({ tab: null, nonce: 0 });
+  const [rightPaneFileRequest, setRightPaneFileRequest] = useState({ file: null, nonce: 0 });
+  const [btwPaneWidth, setBtwPaneWidth] = useState(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('orion_btw_pane_width') || '', 10);
+      if (Number.isFinite(saved)) return Math.min(900, Math.max(300, saved));
+    } catch {}
+    return 500;
+  });
+  const handleBtwWidthChange = useCallback((nextWidth) => {
+    const maxW = typeof window !== 'undefined'
+      ? Math.max(300, Math.min(900, Math.floor(window.innerWidth * 0.65)))
+      : 900;
+    const clamped = Math.min(maxW, Math.max(300, Math.round(nextWidth)));
+    setBtwPaneWidth(clamped);
+    try {
+      localStorage.setItem('orion_btw_pane_width', String(clamped));
+    } catch {}
+    if (typeof window !== 'undefined') {
+      const remainingWithExpandedSidebar = window.innerWidth - 260 - clamped;
+      if (remainingWithExpandedSidebar < 460) {
+        setIsSidebarCollapsed(true);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const maxW = Math.max(300, Math.min(900, Math.floor(window.innerWidth * 0.65)));
+      setBtwPaneWidth((prev) => (prev > maxW ? maxW : prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [btwTopics, setBtwTopics] = useState([]);
   const [activeBtwTopicId, setActiveBtwTopicId] = useState(null);
   const [isBtwStreaming, setIsBtwStreaming] = useState(false);
@@ -496,8 +619,17 @@ export default function App() {
       return false;
     }
   });
+
+  // Auto-collapse left sidebar when right workspace pane leaves main chat column too narrow
+  useEffect(() => {
+    if (!isSideQuestionOpen || isSidebarCollapsed || typeof window === 'undefined') return;
+    if (window.innerWidth - 260 - btwPaneWidth < 460) {
+      setIsSidebarCollapsed(true);
+    }
+  }, [isSideQuestionOpen, btwPaneWidth, isSidebarCollapsed]);
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState(null);
+  const [expandedWorkedMap, setExpandedWorkedMap] = useState({});
   const [toast, setToast] = useState(null);
 
   // Global Cmd+K / Ctrl+K keyboard shortcut to open Search Palette
@@ -741,6 +873,19 @@ export default function App() {
     }
     return 'medium';
   });
+  const [maxWaveNonce, setMaxWaveNonce] = useState(0);
+  const [isMaxImpact, setIsMaxImpact] = useState(false);
+  const prevReasoningTierRef = useRef(reasoningTier);
+  useEffect(() => {
+    if (reasoningTier === 'max' && prevReasoningTierRef.current !== 'max') {
+      setMaxWaveNonce((n) => n + 1);
+      setIsMaxImpact(true);
+      const t = setTimeout(() => setIsMaxImpact(false), 380);
+      prevReasoningTierRef.current = reasoningTier;
+      return () => clearTimeout(t);
+    }
+    prevReasoningTierRef.current = reasoningTier;
+  }, [reasoningTier]);
 
   // Current View: 'dashboard' (Clean Home with Logo & Greeting) | 'chat' (Full Chat Area) | 'updates'
   const [currentView, setCurrentView] = useState(() => {
@@ -1264,9 +1409,7 @@ export default function App() {
           ...prev,
         ];
       }
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(currentFinalSessions));
-      } catch {}
+      persistSessionsLightweight(currentFinalSessions);
       return currentFinalSessions;
     });
 
@@ -1293,9 +1436,7 @@ export default function App() {
           }
           return s;
         });
-        try {
-          localStorage.setItem('orion_chat_sessions', JSON.stringify(next));
-        } catch {}
+        persistSessionsLightweight(next);
         syncSessionsToServer(next);
         return next;
       });
@@ -2165,6 +2306,10 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
   );
 
   const messagesEndRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const isUserAtBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const lastAutoOpenedSwarmRef = useRef('');
   const abortControllerRef = useRef(null);
   const warmedSessionKeysRef = useRef(new Set());
 
@@ -2211,11 +2356,69 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
   // Bidirectional session synchronization with server & CLI (~/.orion/sessions.json)
   const lastServerUpdatedAtRef = useRef(0);
   const isSyncingSessionsRef = useRef(false);
+  const hydratingSessionIdsRef = useRef(new Set());
 
-  const fetchServerSessions = useCallback(async (isInitial = false) => {
-    if (isGenerating) return;
+  const hydrateSessionMessages = useCallback(async (sessionId, force = false) => {
+    if (!sessionId || isGeneratingRef.current) return;
+    if (!force && hydratingSessionIdsRef.current.has(sessionId)) return;
+    hydratingSessionIdsRef.current.add(sessionId);
     try {
-      const res = await fetch('/api/chat/sessions');
+      const res = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success || !data.session) return;
+      const srv = data.session;
+      const srvMsgs = Array.isArray(srv.messages) ? srv.messages : [];
+
+      setSessions((prevSessions) => {
+        let found = false;
+        const next = prevSessions.map((local) => {
+          if (local.id !== srv.id) return local;
+          found = true;
+          const localMsgs = Array.isArray(local.messages) ? local.messages : [];
+          const lastLocal = localMsgs[localMsgs.length - 1];
+          if (!force && (localMsgs.length > srvMsgs.length || (lastLocal && (lastLocal.aborted || lastLocal.isError)))) {
+            return {
+              ...local,
+              ...srv,
+              title: local.title || srv.title,
+              messages: localMsgs,
+              messageCount: Math.max(Number(srv.messageCount || 0), localMsgs.length),
+              _messagesLoaded: true,
+            };
+          }
+          const withMeta = srvMsgs.map((sm, idx) => {
+            const lm = localMsgs[idx];
+            if (lm && lm.role === sm.role && lm.workDurationMs && !sm.workDurationMs) {
+              return { ...sm, workDurationMs: lm.workDurationMs };
+            }
+            return sm;
+          });
+          return {
+            ...local,
+            ...srv,
+            messages: withMeta,
+            messageCount: withMeta.length,
+            _messagesLoaded: true,
+          };
+        });
+        if (!found) {
+          next.unshift({ ...srv, messages: srvMsgs, messageCount: srvMsgs.length, _messagesLoaded: true });
+        }
+        persistSessionsLightweight(next);
+        return next;
+      });
+    } catch {
+      // ignore network error
+    } finally {
+      hydratingSessionIdsRef.current.delete(sessionId);
+    }
+  }, []);
+
+  const fetchServerSessions = useCallback(async (isInitial = false, forceRefresh = false) => {
+    if (isGeneratingRef.current) return;
+    try {
+      const res = await fetch('/api/chat/sessions?summary=1');
       if (!res.ok) return;
       const data = await res.json();
       if (!data.success) return;
@@ -2247,85 +2450,185 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
         if (serverSessions.length > 0) {
           lastServerUpdatedAtRef.current = serverUpdated;
-          let localSessions = [];
-          try {
-            const saved = localStorage.getItem('orion_chat_sessions');
-            if (saved) localSessions = JSON.parse(saved) || [];
-          } catch {}
           const localMap = new Map((localSessions || []).map((s) => [s.id, s]));
           const safeMerged = serverSessions.map((srv) => {
             const loc = localMap.get(srv.id);
-            if (loc && (loc.messages || []).length > (srv.messages || []).length) {
-              return { ...srv, messages: loc.messages, title: loc.title || srv.title };
+            const hasSrvMessages = Array.isArray(srv.messages);
+            const srvMsgs = hasSrvMessages ? srv.messages : [];
+            const locMsgs = Array.isArray(loc?.messages) ? loc.messages : [];
+            const expectedCount = typeof srv.messageCount === 'number' ? srv.messageCount : srvMsgs.length;
+
+            if (hasSrvMessages && srvMsgs.length > 0) {
+              if (locMsgs.length > srvMsgs.length) {
+                return { ...srv, messages: locMsgs, title: loc.title || srv.title, _messagesLoaded: true };
+              }
+              return { ...srv, messages: srvMsgs, _messagesLoaded: true };
             }
-            return srv;
+
+            return {
+              ...srv,
+              projectPath: srv.projectPath || srv.workspaceRoot || loc?.projectPath || null,
+              messages: locMsgs,
+              messageCount: expectedCount,
+              _messagesLoaded: expectedCount === 0,
+            };
           });
           setSessions(safeMerged);
+          const targetActiveId = serverActiveId || activeSessionId || safeMerged[0]?.id;
           if (serverActiveId) {
             setActiveSessionId(serverActiveId);
           }
-          try {
-            localStorage.setItem('orion_chat_sessions', JSON.stringify(safeMerged));
-          } catch {}
+          persistSessionsLightweight(safeMerged);
+          if (targetActiveId) {
+            hydrateSessionMessages(targetActiveId, true);
+          }
         }
         return;
       }
 
-      // Subsequent syncs (focus / visibility / poll):
-      // Only apply if server has newer data, and NEVER wipe local sessions that have more messages!
-      const hasNewerData = serverUpdated > lastServerUpdatedAtRef.current;
-      if (hasNewerData && !isGenerating && !isSyncingSessionsRef.current) {
-        lastServerUpdatedAtRef.current = serverUpdated;
+      // Subsequent syncs (SSE / focus / visibility / fallback poll):
+      // Update lightweight summary metadata while preserving already-loaded messages in memory.
+      const hasNewerData = forceRefresh || serverUpdated > lastServerUpdatedAtRef.current;
+      if (hasNewerData && !isGeneratingRef.current && !isSyncingSessionsRef.current) {
+        if (serverUpdated) lastServerUpdatedAtRef.current = serverUpdated;
         setSessions((prevSessions) => {
           const prevMap = new Map((prevSessions || []).map((s) => [s.id, s]));
           const merged = serverSessions.map((srv) => {
             const local = prevMap.get(srv.id);
-            if (!local) return srv;
-            const localMsgs = local.messages || [];
-            const srvMsgs = srv.messages || [];
-            if (localMsgs.length > srvMsgs.length) {
+            const hasSrvMessages = Array.isArray(srv.messages);
+            const srvMsgs = hasSrvMessages ? srv.messages : [];
+            const expectedCount = typeof srv.messageCount === 'number' ? srv.messageCount : srvMsgs.length;
+
+            if (!local) {
               return {
+                ...srv,
+                projectPath: srv.projectPath || srv.workspaceRoot || null,
+                messages: srvMsgs,
+                messageCount: expectedCount,
+                _messagesLoaded: hasSrvMessages || expectedCount === 0,
+              };
+            }
+
+            const localMsgs = Array.isArray(local.messages) ? local.messages : [];
+            if (!hasSrvMessages) {
+              const needsHydration = expectedCount > localMsgs.length;
+              return {
+                ...local,
+                ...srv,
+                projectPath: srv.projectPath || srv.workspaceRoot || local.projectPath || null,
+                title: srv.title || local.title,
+                messages: localMsgs,
+                messageCount: Math.max(expectedCount, localMsgs.length),
+                _messagesLoaded: needsHydration ? false : local._messagesLoaded !== false,
+              };
+            }
+
+            const lastLocal = localMsgs[localMsgs.length - 1];
+            if (localMsgs.length > srvMsgs.length || (lastLocal && (lastLocal.aborted || lastLocal.isError))) {
+              return {
+                ...local,
                 ...srv,
                 title: local.title || srv.title,
                 messages: localMsgs,
+                _messagesLoaded: true,
               };
             }
-            return srv;
+            if (srvMsgs.length === localMsgs.length) {
+              const withMeta = srvMsgs.map((sm, idx) => {
+                const lm = localMsgs[idx];
+                if (lm && lm.role === sm.role && lm.workDurationMs && !sm.workDurationMs) {
+                  return { ...sm, workDurationMs: lm.workDurationMs };
+                }
+                return sm;
+              });
+              return { ...local, ...srv, messages: withMeta, _messagesLoaded: true };
+            }
+            return { ...local, ...srv, messages: srvMsgs, _messagesLoaded: true };
           });
           for (const local of prevSessions) {
             if (!merged.some((s) => s.id === local.id)) {
               merged.push(local);
             }
           }
-          try {
-            localStorage.setItem('orion_chat_sessions', JSON.stringify(merged));
-          } catch {}
+          persistSessionsLightweight(merged);
           return merged;
         });
 
-        if (serverActiveId && serverActiveId !== activeSessionId) {
+        const { urlSessionParam, urlCwdParam } = (() => {
+          try {
+            const sp = new URLSearchParams(window.location.search);
+            return {
+              urlSessionParam: sp.get('session')?.trim() || null,
+              urlCwdParam: sp.get('cwd')?.trim() || null,
+            };
+          } catch {
+            return { urlSessionParam: null, urlCwdParam: null };
+          }
+        })();
+
+        if (urlSessionParam && !serverSessions.some((s) => s.id === urlSessionParam)) {
+          const folderTitle = urlCwdParam
+            ? urlCwdParam.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Percakapan Baru'
+            : 'Percakapan Baru';
+          setSessions((prev) => {
+            if (prev.some((s) => s.id === urlSessionParam)) return prev;
+            const freshSession = {
+              id: urlSessionParam,
+              title: folderTitle,
+              projectPath: urlCwdParam || null,
+              createdAt: new Date().toISOString(),
+              messages: [],
+              _messagesLoaded: true,
+              source: 'cli',
+            };
+            return [freshSession, ...prev];
+          });
+        }
+
+        if (urlSessionParam) {
+          if (activeSessionId !== urlSessionParam) {
+            setActiveSessionId(urlSessionParam);
+          }
+          setCurrentView('chat');
+          try {
+            window.history.replaceState({}, '', `${window.location.pathname}?view=chat`);
+          } catch {}
+        } else if (
+          serverActiveId &&
+          (!activeSessionId || activeSessionId === 'session-default') &&
+          serverActiveId !== activeSessionId
+        ) {
           setActiveSessionId(serverActiveId);
         }
       }
     } catch {
       // offline / network error
     }
-  }, [isGenerating, activeSessionId]);
+  }, [activeSessionId, hydrateSessionMessages]);
 
-  // Debounce localStorage persistence and sync to ~/.orion/sessions.json
+  // Lazy-load active session messages whenever switching to an unhydrated session
+  useEffect(() => {
+    if (!activeSessionId || isGeneratingRef.current) return;
+    const target = (sessionsRef.current || []).find((s) => s.id === activeSessionId);
+    if (!target || target._messagesLoaded === false) {
+      hydrateSessionMessages(activeSessionId, false);
+    }
+  }, [activeSessionId, hydrateSessionMessages]);
+
+  // Debounce localStorage persistence and sync hydrated sessions to ~/.orion/sessions.json
   useEffect(() => {
     if (isGenerating || sessions.length === 0) return;
     const timeoutId = setTimeout(async () => {
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(sessions));
-      } catch {}
+      persistSessionsLightweight(sessions);
+      const hydratedSessions = sessions.filter((s) => s._messagesLoaded !== false);
+      if (hydratedSessions.length === 0) return;
 
       try {
         isSyncingSessionsRef.current = true;
         const res = await fetch('/api/chat/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessions, activeSessionId }),
+          body: JSON.stringify({ sessions: hydratedSessions, activeSessionId }),
         });
         if (res.ok) {
           const data = await res.json();
@@ -2340,7 +2643,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     return () => clearTimeout(timeoutId);
   }, [sessions, activeSessionId, isGenerating]);
 
-  // Listen for window focus, visibilitychange, and gentle poll to catch CLI messages
+  // Real-time SSE sync (/api/chat/events) + focus/visibility + 30s fallback poll
   useEffect(() => {
     fetchServerSessions(true);
 
@@ -2354,37 +2657,190 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
+    let es = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/chat/events');
+        const handleSseUpdate = (raw) => {
+          try {
+            const payload = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (payload && payload.type && payload.type !== 'sessions_updated') return;
+          } catch {
+            // allow plain ping/event payloads
+          }
+          fetchServerSessions(false, true);
+          const currentId = activeSessionIdRef.current;
+          if (currentId && !isGeneratingRef.current) {
+            hydrateSessionMessages(currentId, true);
+          }
+        };
+        es.onmessage = (ev) => handleSseUpdate(ev.data);
+        es.addEventListener('sessions_updated', (ev) => handleSseUpdate(ev.data));
+      } catch {
+        // EventSource unavailable
+      }
+    }
+
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible') {
         fetchServerSessions(false);
       }
-    }, 10000);
+    }, 30000);
 
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       clearInterval(intervalId);
+      if (es) es.close();
     };
-  }, [fetchServerSessions]);
+  }, [fetchServerSessions, hydrateSessionMessages]);
+
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 140) {
+      isUserAtBottomRef.current = true;
+    } else if (el.scrollTop < lastScrollTopRef.current - 2) {
+      // Only disengage auto-scroll when the user actually scrolls upward, not when new content expands below
+      isUserAtBottomRef.current = false;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
 
   const isScrollingRef = useRef(false);
-  const scrollToBottom = (instant = false) => {
-    if (!messagesEndRef.current) return;
+  const scrollToBottom = (instant = false, force = false) => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (!force && !isUserAtBottomRef.current) return;
     if (instant || isGenerating) {
       if (isScrollingRef.current) return;
       isScrollingRef.current = true;
       requestAnimationFrame(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+        if (force || isUserAtBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+          lastScrollTopRef.current = el.scrollTop;
+        }
         isScrollingRef.current = false;
       });
     } else {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      lastScrollTopRef.current = el.scrollHeight;
     }
   };
+
+  useEffect(() => {
+    isUserAtBottomRef.current = true;
+    lastAutoOpenedSwarmRef.current = '';
+  }, [activeSessionId]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
   const messages = activeSession ? activeSession.messages : [];
   const activeProjectPath = activeSession?.projectPath || null;
+
+  const openSubagentsPane = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const targetW = Math.max(340, Math.min(640, Math.round(window.innerWidth * 0.4)));
+      handleBtwWidthChange(targetW);
+    }
+    setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab: 'subagents', nonce: prev.nonce + 1 }));
+  }, [handleBtwWidthChange]);
+
+  const handleOpenFileInPane = useCallback((filePath) => {
+    if (!filePath || typeof filePath !== 'string') return;
+    setIsSideQuestionOpen(true);
+    setRightPaneFileRequest((prev) => ({ file: filePath, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const subagentSwarms = useMemo(() => {
+    if (currentView !== 'chat') return [];
+    const list = [];
+    for (const m of messages || []) {
+      const sources = [];
+      if (Array.isArray(m.timeline)) {
+        for (const item of m.timeline) {
+          if (item?.toolCall) sources.push(item.toolCall);
+        }
+      } else if (Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) sources.push(tc);
+      }
+      for (const tc of sources) {
+        const name = String(tc?.tool || tc?.toolName || tc?.name || '').toLowerCase();
+        if (name === 'task' || name === 'swarm' || name === 'workpool') {
+          list.push({
+            id: tc.id || `${m.id}-swarm-${list.length}`,
+            messageId: m.id,
+            status: tc.status || 'completed',
+            args: tc.args,
+            swarm: tc.result?.swarm || null,
+          });
+        }
+      }
+    }
+    return list;
+  }, [messages, currentView]);
+
+  const handleCopyToClipboard = useCallback((text) => {
+    navigator.clipboard?.writeText(text);
+    showToast('Disalin ke clipboard');
+  }, []);
+
+  const handleCloseRightPane = useCallback(() => {
+    setIsSideQuestionOpen(false);
+  }, []);
+
+  const workspaceBackgroundTasks = useMemo(
+    () =>
+      subagentSwarms
+        .flatMap((entry) => entry.swarm?.workers || [])
+        .slice(-8)
+        .map((w, idx) => ({
+          id: w.id || `sub-${idx}`,
+          label: w.id || w.name || 'Subagent',
+          status: w.status || '',
+        })),
+    [subagentSwarms]
+  );
+
+  const openRightPaneTo = useCallback((tab) => {
+    setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const [overviewGitStats, setOverviewGitStats] = useState(null);
+  useEffect(() => {
+    if (currentView !== 'chat' || messages.length === 0 || isSideQuestionOpen || !activeProjectPath) return;
+    let active = true;
+    const params = new URLSearchParams({ root: activeProjectPath });
+    fetch(`/api/workspace/git-review?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active) return;
+        if (data?.success && data.isGitRepo) {
+          setOverviewGitStats(data.summary || { additions: 0, deletions: 0, fileCount: 0 });
+        } else {
+          setOverviewGitStats(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentView, isSideQuestionOpen, activeProjectPath, isGenerating]);
+
+  // Auto-open right sidebar at ~40% width ONLY when AI is actively generating a new subagent swarm
+  useEffect(() => {
+    if (!isGenerating || currentView !== 'chat' || subagentSwarms.length === 0) return;
+    const lastMsg = messages[messages.length - 1];
+    const latest = subagentSwarms[subagentSwarms.length - 1];
+    if (!lastMsg || latest.messageId !== lastMsg.id) return;
+    const hasRunning = latest.status === 'running' || (latest.swarm?.running || 0) > 0;
+    if (hasRunning && latest.id && lastAutoOpenedSwarmRef.current !== latest.id) {
+      lastAutoOpenedSwarmRef.current = latest.id;
+      openSubagentsPane();
+    }
+  }, [isGenerating, currentView, messages, subagentSwarms, openSubagentsPane]);
   const activeProjectName = activeSession?.projectName || null;
 
   const handleSelectProject = async (projectPath, projectName) => {
@@ -2433,13 +2889,18 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     setTimeout(() => setToast(null), 2500);
   };
 
-  const handleNewSession = async () => {
+  const handleNewSession = async (projectOverride = null) => {
     soundEffects.newChat?.();
+    const projectPath = projectOverride?.path || null;
+    const projectName = projectOverride?.name || null;
     try {
       const res = await fetch('/api/chat/sessions/new', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: 'Percakapan Baru' }),
+        body: JSON.stringify({
+          title: 'Percakapan Baru',
+          ...(projectPath ? { projectPath, projectName } : {}),
+        }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -2459,8 +2920,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       title: 'Percakapan Baru',
       createdAt: new Date().toISOString(),
       messages: [],
-      projectPath: null,
-      projectName: null,
+      projectPath,
+      projectName,
     };
     setSessions((prev) => [newSession, ...prev]);
     setActiveSessionId(newSession.id);
@@ -2491,6 +2952,49 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setActiveSessionId(remaining[0]?.id || 'session-default');
     }
+  };
+
+  const handleDeleteProject = async (projectPath, projectName, projectSessionIds = []) => {
+    const idSet = new Set(projectSessionIds);
+    const normalizedPath = String(projectPath || '').replace(/[\\/]+$/, '');
+
+    // Delete all sessions under this project on server (including CLI jsonl files)
+    await Promise.allSettled(
+      Array.from(idSet).map((sid) => fetch(`/api/chat/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' }))
+    );
+    fetch('/api/workspace/recent', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: normalizedPath }),
+    }).catch(() => {});
+
+    let nextActiveId = null;
+    setSessions((prev) => {
+      const remaining = prev.filter(
+        (s) => !idSet.has(s.id) && String(s.projectPath || '').replace(/[\\/]+$/, '') !== normalizedPath
+      );
+      if (remaining.length === 0) {
+        const fresh = {
+          id: `session-${Date.now()}`,
+          title: 'Percakapan Baru',
+          createdAt: new Date().toISOString(),
+          messages: [],
+          projectPath: null,
+          projectName: null,
+        };
+        nextActiveId = fresh.id;
+        return [fresh];
+      }
+      if (idSet.has(activeSessionId)) {
+        nextActiveId = remaining[0].id;
+      }
+      return remaining;
+    });
+
+    if (nextActiveId) {
+      setActiveSessionId(nextActiveId);
+    }
+    showToast(`Project "${projectName || normalizedPath}" dihapus dari daftar.`);
   };
 
   const handleClearAllSessions = () => {
@@ -2566,6 +3070,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     if (!question || isBtwStreaming) return;
 
     setIsSideQuestionOpen(true);
+    setRightPaneTabRequest((prev) => ({ tab: 'btw', nonce: prev.nonce + 1 }));
     setIsBtwStreaming(true);
 
     const existingTopic = topicIdOverride
@@ -2578,10 +3083,24 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     const newTurn = {
       question,
       answer: '',
+      timeline: [],
+      toolCalls: [],
       status: 'running',
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+
+    const mainContextSummary = !existingTopic
+      ? (messages || [])
+          .slice(-6)
+          .map((m) => {
+            const roleLabel = m.role === 'user' ? 'User' : 'Assistant';
+            const snippet = String(m.content || '').trim().slice(0, 500);
+            return snippet ? `${roleLabel}: ${snippet}` : '';
+          })
+          .filter(Boolean)
+          .join('\n')
+      : '';
 
     setBtwTopics((prev) => {
       if (existingTopic) {
@@ -2604,6 +3123,22 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
     let realTopicId = existingTopic?.id || optimisticId;
 
+    const updateLatestBtwTurn = (recordId, updater) => {
+      const matchId = recordId || realTopicId;
+      setBtwTopics((prev) =>
+        prev.map((t) => {
+          if (t.id !== matchId && t.id !== optimisticId && t.id !== realTopicId) return t;
+          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
+          if (followUps.length > 0) {
+            const lastIdx = followUps.length - 1;
+            followUps[lastIdx] = updater({ ...followUps[lastIdx] });
+            return { ...t, followUps };
+          }
+          return updater({ ...t });
+        })
+      );
+    };
+
     const upsertRecord = (record) => {
       if (!record?.id) return;
       realTopicId = record.id;
@@ -2622,24 +3157,147 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       setActiveBtwTopicId((prevId) => (prevId === optimisticId || !prevId ? record.id : prevId));
     };
 
-    const appendDelta = (recordId, delta) => {
-      if (!delta) return;
-      const matchId = recordId || realTopicId;
-      setBtwTopics((prev) =>
-        prev.map((t) => {
-          if (t.id !== matchId && t.id !== optimisticId && t.id !== realTopicId) return t;
-          const followUps = Array.isArray(t.followUps) ? [...t.followUps] : [];
-          if (followUps.length > 0) {
-            const lastIdx = followUps.length - 1;
-            followUps[lastIdx] = {
-              ...followUps[lastIdx],
-              answer: `${followUps[lastIdx].answer || ''}${delta}`,
-            };
-            return { ...t, followUps };
+    const applyBtwAgentEvent = (parsed) => {
+      const recId = parsed.recordId || realTopicId;
+      if (parsed.type === 'btw_delta' || parsed.type === 'text_delta') {
+        const delta = parsed.delta || '';
+        if (!delta) return;
+        updateLatestBtwTurn(recId, (turn) => ({
+          ...turn,
+          answer: `${turn.answer || ''}${delta}`,
+        }));
+      } else if (parsed.type === 'agent_thought_start') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          if (!timeline.some((i) => i.id === id)) {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: '',
+              isStreaming: true,
+              startedAt: parsed.startedAt || Date.now(),
+            });
           }
-          return { ...t, answer: `${t.answer || ''}${delta}` };
-        })
-      );
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'agent_thought_chunk') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          const idx = timeline.findIndex((i) => i.id === id);
+          if (idx !== -1) {
+            timeline[idx] = {
+              ...timeline[idx],
+              thought: `${timeline[idx].thought || ''}${parsed.chunk || ''}`,
+              isStreaming: true,
+            };
+          } else {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: parsed.chunk || '',
+              isStreaming: true,
+              startedAt: Date.now(),
+            });
+          }
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'agent_thought_done' || parsed.type === 'agent_thought') {
+        updateLatestBtwTurn(recId, (turn) => {
+          const timeline = Array.isArray(turn.timeline) ? [...turn.timeline] : [];
+          const id = `thought-${parsed.step || 1}`;
+          const idx = timeline.findIndex((i) => i.id === id);
+          if (idx !== -1) {
+            timeline[idx] = {
+              ...timeline[idx],
+              thought: parsed.thought || parsed.content || timeline[idx].thought,
+              isStreaming: false,
+              durationMs: parsed.durationMs ?? (Date.now() - (timeline[idx].startedAt || Date.now())),
+            };
+          } else if ((parsed.thought || parsed.content || '').trim()) {
+            timeline.push({
+              id,
+              kind: 'thought',
+              step: parsed.step || 1,
+              thought: parsed.thought || parsed.content || '',
+              isStreaming: false,
+              durationMs: parsed.durationMs ?? 0,
+            });
+          }
+          return { ...turn, timeline };
+        });
+      } else if (parsed.type === 'tool_call_start') {
+        const newTc = {
+          id: parsed.toolCallId,
+          tool: parsed.tool,
+          args: parsed.args,
+          status: parsed.needsApproval ? 'waiting_approval' : 'running',
+          reason: parsed.reason,
+          step: parsed.step,
+        };
+        updateLatestBtwTurn(recId, (turn) => {
+          const toolCalls = [
+            ...(Array.isArray(turn.toolCalls) ? turn.toolCalls : []).filter((t) => t.id !== newTc.id),
+            newTc,
+          ];
+          const timeline = [
+            ...(Array.isArray(turn.timeline) ? turn.timeline : []).filter(
+              (i) => !(i.kind === 'tool' && i.id === newTc.id)
+            ),
+            { id: newTc.id, kind: 'tool', toolCall: newTc },
+          ];
+          return { ...turn, toolCalls, timeline };
+        });
+      } else if (
+        parsed.type === 'tool_call_update' ||
+        parsed.type === 'tool_call_complete' ||
+        parsed.type === 'tool_call_waiting_choice' ||
+        parsed.type === 'tool_call_waiting_approval' ||
+        parsed.type === 'tool_call_running' ||
+        parsed.type === 'tool_call_rejected'
+      ) {
+        const patch = {};
+        if (parsed.type === 'tool_call_update') {
+          patch.result = parsed.result;
+          const swarm = parsed.result?.swarm;
+          if (swarm) {
+            patch.status = swarm.running > 0 ? 'running' : (swarm.failed > 0 && swarm.completed === 0 ? 'error' : 'completed');
+          }
+        } else if (parsed.type === 'tool_call_complete') {
+          const swarmStillRunning = parsed.result?.swarm?.running > 0;
+          patch.status = parsed.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed');
+          patch.result = parsed.result;
+          patch.durationMs = parsed.durationMs;
+          patch.durationSec = parsed.durationSec;
+          patch.summary = parsed.summary;
+        } else if (parsed.type === 'tool_call_waiting_choice') {
+          patch.status = 'waiting_choice';
+          patch.question = parsed.question;
+          patch.options = parsed.options;
+        } else if (parsed.type === 'tool_call_waiting_approval') {
+          patch.status = 'waiting_approval';
+          patch.reason = parsed.reason;
+        } else if (parsed.type === 'tool_call_running') {
+          patch.status = 'running';
+        } else if (parsed.type === 'tool_call_rejected') {
+          patch.status = 'rejected';
+        }
+
+        updateLatestBtwTurn(recId, (turn) => {
+          const toolCalls = (Array.isArray(turn.toolCalls) ? turn.toolCalls : []).map((t) =>
+            t.id === parsed.toolCallId ? { ...t, ...patch } : t
+          );
+          const timeline = (Array.isArray(turn.timeline) ? turn.timeline : []).map((i) =>
+            i.kind === 'tool' && i.id === parsed.toolCallId
+              ? { ...i, toolCall: { ...i.toolCall, ...patch } }
+              : i
+          );
+          return { ...turn, toolCalls, timeline };
+        });
+      }
     };
 
     const applyTerminalStatus = (status, errorMessage) => {
@@ -2675,6 +3333,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           reasoningTier,
           customProvider: activeCustomProvider,
           orionApiKey: userOrionApiKey,
+          mainContextSummary,
         }),
         signal: controller.signal,
       });
@@ -2700,12 +3359,12 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               const parsed = JSON.parse(line.slice(6));
               if (parsed.type === 'btw_record' && parsed.record) {
                 upsertRecord(parsed.record);
-              } else if (parsed.type === 'btw_delta') {
-                appendDelta(parsed.recordId, parsed.delta);
               } else if (parsed.type === 'btw_done' && parsed.record) {
                 upsertRecord(parsed.record);
               } else if (parsed.type === 'btw_error') {
                 applyTerminalStatus('error', parsed.message);
+              } else {
+                applyBtwAgentEvent(parsed);
               }
             } catch {}
           }
@@ -2724,6 +3383,46 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }
   };
 
+  const workspaceBtwProps = useMemo(
+    () => ({
+      topics: btwTopics,
+      activeTopicId: activeBtwTopicId,
+      onSelectTopic: (id) => setActiveBtwTopicId(id),
+      onNewTopic: () => setActiveBtwTopicId(null),
+      onDeleteTopic: (id) => {
+        setBtwTopics((prev) => {
+          const next = prev.filter((t) => t.id !== id);
+          if (activeBtwTopicId === id) {
+            setActiveBtwTopicId(next[0]?.id || null);
+          }
+          return next;
+        });
+      },
+      onSendQuestion: handleSendBtwQuestion,
+      onCancelQuestion: handleCancelBtw,
+      onInjectToMain: (answer) => {
+        setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
+        setCurrentView('chat');
+        showToast('Jawaban disisipkan ke kotak input utama');
+      },
+      model: selectedModel,
+      reasoningTier,
+      onApproveTool: handleApproveTool,
+      onRejectTool: handleRejectTool,
+      onChooseOption: handleChooseOption,
+      isStreaming: isBtwStreaming,
+      streamingTopicId: streamingBtwTopicId,
+    }),
+    [
+      btwTopics,
+      activeBtwTopicId,
+      selectedModel,
+      reasoningTier,
+      isBtwStreaming,
+      streamingBtwTopicId,
+    ]
+  );
+
   const executeCliSlashCommand = async (rawCommandText) => {
     const clean = rawCommandText.trim();
     const spaceIdx = clean.indexOf(' ');
@@ -2734,6 +3433,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       setInput('');
       setActiveSkill(null);
       setIsSideQuestionOpen(true);
+      setRightPaneTabRequest((prev) => ({ tab: 'btw', nonce: prev.nonce + 1 }));
       if (args) {
         handleSendBtwQuestion(args, null);
       } else {
@@ -2973,11 +3673,15 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
     const modelSupportsReasoning = isReasoningSupported(
       modelToUseForMessage,
-      activeCustomProvider?.modelId || activeCustomProvider?.name || ''
+      activeCustomProvider?.modelId || activeCustomProvider?.name || '',
+      activeCustomProvider
     );
-    const activeReasoningTier = modelSupportsReasoning ? reasoningTier : null;
+    const activeReasoningTier = isAgentMode
+      ? (reasoningTier || 'medium')
+      : (modelSupportsReasoning ? reasoningTier : null);
 
-    const aiMessageId = `msg-ai-${Date.now()}`;
+    const workStartedAt = Date.now();
+    const aiMessageId = `msg-ai-${workStartedAt}`;
     const initialAiMessage = {
       id: aiMessageId,
       role: 'assistant',
@@ -2986,6 +3690,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       isVisionTask: isVisionRouted,
       reasoningTier: activeReasoningTier,
       customProvider: activeCustomProvider,
+      workStartedAt,
       timestamp: new Date().toISOString(),
     };
 
@@ -3026,9 +3731,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         };
         finalSessions = [newSess, ...prev];
       }
-      try {
-        localStorage.setItem('orion_chat_sessions', JSON.stringify(finalSessions));
-      } catch {}
+      persistSessionsLightweight(finalSessions);
       return finalSessions;
     });
 
@@ -3283,15 +3986,26 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 upsertTimelineTool({ id: parsed.toolCallId, status: 'running' });
                 commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'tool_call_update') {
+                const swarmData = parsed.result?.swarm;
+                const nextStatus = swarmData
+                  ? (swarmData.running > 0 ? 'running' : (swarmData.failed > 0 && swarmData.completed === 0 ? 'error' : 'completed'))
+                  : undefined;
                 toolCallsList = toolCallsList.map((tc) =>
-                  tc.id === parsed.toolCallId ? { ...tc, result: parsed.result } : tc
+                  tc.id === parsed.toolCallId
+                    ? { ...tc, result: parsed.result, ...(nextStatus ? { status: nextStatus } : {}) }
+                    : tc
                 );
-                upsertTimelineTool({ id: parsed.toolCallId, result: parsed.result });
+                upsertTimelineTool({
+                  id: parsed.toolCallId,
+                  result: parsed.result,
+                  ...(nextStatus ? { status: nextStatus } : {}),
+                });
                 hasNewChunk = true;
               } else if (parsed.type === 'tool_call_complete') {
+                const swarmStillRunning = parsed.result?.swarm?.running > 0;
                 const patch = {
                   id: parsed.toolCallId,
-                  status: parsed.isError ? 'error' : 'completed',
+                  status: parsed.isError ? 'error' : (swarmStillRunning ? 'running' : 'completed'),
                   result: parsed.result,
                   durationMs: parsed.durationMs,
                   durationSec: parsed.durationSec,
@@ -3314,6 +4028,18 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
               } else if (parsed.type === 'agent_chunk') {
                 if (parsed.chunk) {
                   accumulated += parsed.chunk;
+                  const lastItem = timelineList[timelineList.length - 1];
+                  if (lastItem && lastItem.kind === 'text') {
+                    timelineList = [
+                      ...timelineList.slice(0, -1),
+                      { ...lastItem, text: `${lastItem.text || ''}${parsed.chunk}` },
+                    ];
+                  } else {
+                    timelineList = [
+                      ...timelineList,
+                      { kind: 'text', id: `text-${timelineList.length}-${Date.now()}`, text: parsed.chunk },
+                    ];
+                  }
                   hasNewChunk = true;
                 }
               } else if (parsed.type === 'agent_done') {
@@ -3322,7 +4048,16 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                     ? { ...item, isStreaming: false, durationMs: item.durationMs ?? (Date.now() - (item.startedAt || Date.now())) }
                     : item
                 );
-                accumulated = parsed.finalAnswer || accumulated;
+                if (parsed.finalAnswer) {
+                  accumulated = parsed.finalAnswer;
+                  const hasAnyText = timelineList.some((i) => i.kind === 'text' && i.text && i.text.trim());
+                  if (!hasAnyText) {
+                    timelineList = [
+                      ...timelineList,
+                      { kind: 'text', id: `text-final-${Date.now()}`, text: parsed.finalAnswer },
+                    ];
+                  }
+                }
                 commitUpdate(accumulated, toolCallsList, timelineList);
               } else if (parsed.type === 'stream_end') {
                 if (parsed.result?.cliSessionId) {
@@ -3411,6 +4146,21 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         );
       }
 
+      // Save total work duration on the completed assistant message
+      const totalWorkMs = Math.max(100, Date.now() - workStartedAt);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === (promotedCliSession?.id || targetSessionId)
+            ? {
+                ...s,
+                messages: (s.messages || []).map((m) =>
+                  m.id === aiMessageId ? { ...m, workDurationMs: totalWorkMs } : m
+                ),
+              }
+            : s
+        )
+      );
+
       soundEffects.playReceive();
     } catch (err) {
       console.error('Failed to get response:', err);
@@ -3421,23 +4171,41 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       const isAbort = err.name === 'AbortError' || err.message?.includes('aborted');
       if (isAbort) {
-        if (!accumulated.trim()) {
-          setSessions((prev) =>
-            prev.map((s) => {
-              if (s.id === targetSessionId) {
-                return {
-                  ...s,
-                  messages: (s.messages || []).map((m) =>
-                    m.id === aiMessageId ? { ...m, content: 'Respon dihentikan oleh pengguna.' } : m
-                  ),
-                };
-              }
-              return s;
-            })
-          );
-        } else {
-          commitUpdate(accumulated);
-        }
+        const abortDurationMs = Math.max(100, Date.now() - workStartedAt);
+        const finalizedTimeline = timelineList.map((item) => {
+          if (item.kind === 'thought' && item.isStreaming) {
+            return { ...item, isStreaming: false, durationMs: item.durationMs ?? (Date.now() - (item.startedAt || workStartedAt)) };
+          }
+          if (item.kind === 'tool' && item.toolCall?.status === 'running') {
+            return { ...item, toolCall: { ...item.toolCall, status: 'rejected' } };
+          }
+          return item;
+        });
+        const finalizedTools = toolCallsList.map((tc) =>
+          tc.status === 'running' ? { ...tc, status: 'rejected' } : tc
+        );
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: (s.messages || []).map((m) =>
+                  m.id === aiMessageId
+                    ? {
+                        ...m,
+                        content: accumulated.trim() ? accumulated : 'Respon dihentikan oleh pengguna.',
+                        aborted: true,
+                        workDurationMs: abortDurationMs,
+                        ...(finalizedTools.length > 0 ? { toolCalls: finalizedTools } : {}),
+                        ...(finalizedTimeline.length > 0 ? { timeline: finalizedTimeline } : {}),
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
         return;
       }
 
@@ -3466,9 +4234,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
 
       // Persist latest sessions state to disk and server
       setSessions((latest) => {
-        try {
-          localStorage.setItem('orion_chat_sessions', JSON.stringify(latest));
-        } catch {}
+        persistSessionsLightweight(latest);
         fetch('/api/chat/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3505,8 +4271,253 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
     }).catch(() => {});
   };
 
-  const handleRemoveQueuedMessage = (id) => {
+  const fetchAgentState = useCallback(async () => {
+    if (!activeSessionId) return;
+    try {
+      const params = new URLSearchParams({ sessionId: activeSessionId });
+      if (activeProjectPath) params.set('workspaceRoot', activeProjectPath);
+      const res = await fetch(`/api/agent/state?${params.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success) return;
+      if (data.active && data.state) {
+        setAgentState(data.state);
+        if (Array.isArray(data.state.queuedMessages)) {
+          const serverQueued = data.state.queuedMessages.map((entry, idx) => ({
+            id: `srv-q-${activeSessionId}-${idx}-${typeof entry === 'string' ? entry.slice(0, 16) : entry?.id || idx}`,
+            sessionId: activeSessionId,
+            text: typeof entry === 'string' ? entry : (entry?.message || entry?.text || ''),
+            fromServer: true,
+            serverIndex: idx,
+          }));
+          setQueuedMessages((prev) => {
+            const otherSessions = prev.filter((q) => q.sessionId !== activeSessionId);
+            const localOnly = prev.filter((q) => q.sessionId === activeSessionId && !q.fromServer);
+            return [...otherSessions, ...serverQueued, ...localOnly];
+          });
+        }
+      } else {
+        setAgentState(data.state || null);
+        setQueuedMessages((prev) => prev.filter((q) => q.sessionId !== activeSessionId || !q.fromServer));
+      }
+    } catch {
+      // Gracefully ignore when endpoint is unavailable
+    }
+  }, [activeSessionId, activeProjectPath]);
+
+  // Fetch agent state on session switch
+  useEffect(() => {
+    if (currentView === 'chat' && activeSessionId) {
+      fetchAgentState();
+    }
+  }, [activeSessionId, activeProjectPath, currentView, fetchAgentState]);
+
+  // Fetch agent state whenever a streaming turn finishes
+  const wasGeneratingForStateRef = useRef(false);
+  useEffect(() => {
+    if (wasGeneratingForStateRef.current && !isGenerating) {
+      fetchAgentState();
+    }
+    wasGeneratingForStateRef.current = isGenerating;
+  }, [isGenerating, fetchAgentState]);
+
+  // Close engine popover on outside click or Escape
+  useEffect(() => {
+    if (!isEngineMenuOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (engineMenuRef.current && !engineMenuRef.current.contains(e.target)) {
+        setIsEngineMenuOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setIsEngineMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isEngineMenuOpen]);
+
+  const runAgentPowerCommand = useCallback(
+    async (command, args = '') => {
+      if (!activeSessionId || engineBusy) return;
+      setEngineBusy(true);
+      try {
+        const res = await fetch('/api/agent/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            command,
+            args,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || json.success === false) {
+          throw new Error(json?.message || `Gagal menjalankan /${command}`);
+        }
+        showToast(json.message || `/${command} selesai.`);
+        if (command === 'goal' && args && !['pause', 'resume', 'drop'].includes(args.toLowerCase())) {
+          setGoalInput('');
+        }
+        if (command === 'handoff' || command === 'fork') {
+          const nextId = json.sessionId || json.data?.sessionId || json.session?.id;
+          fetchServerSessions(false, true);
+          if (nextId && nextId !== activeSessionId) {
+            setActiveSessionId(nextId);
+            hydrateSessionMessages(nextId, true);
+          }
+          setIsEngineMenuOpen(false);
+        }
+        fetchAgentState();
+      } catch (err) {
+        showToast(err.message || `Gagal menjalankan /${command}`);
+      } finally {
+        setEngineBusy(false);
+      }
+    },
+    [activeSessionId, activeProjectPath, engineBusy, fetchAgentState, fetchServerSessions, hydrateSessionMessages]
+  );
+
+  const handleSteerAgent = async () => {
+    const message = input.trim();
+    if (!message || !activeSessionId) return;
+    setInput('');
+    try {
+      const res = await fetch('/api/agent/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          message,
+          mode: 'steer',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.success === false) {
+        throw new Error(json?.message || 'Gagal mengirim steer');
+      }
+      showToast('Instruksi steer dikirim ke agen');
+      fetchAgentState();
+    } catch (err) {
+      showToast(err.message || 'Gagal mengirim steer');
+    }
+  };
+
+  const handleQueueAgentMessage = async () => {
+    const rawUserText = input.trim();
+    if (!rawUserText && attachments.length === 0 && !activeSkill) return;
+
+    // If attachments or skill are present, use local queue directly
+    if (attachments.length > 0 || activeSkill) {
+      handleSendMessage();
+      return;
+    }
+
+    const optimisticId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setInput('');
+    setQueuedMessages((prev) => [
+      ...prev,
+      {
+        id: optimisticId,
+        sessionId: activeSessionId,
+        text: rawUserText,
+        attachments: [],
+        skill: null,
+        fromServer: true,
+      },
+    ]);
+    skipAutoQueueRef.current = false;
+
+    try {
+      const res = await fetch('/api/agent/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          workspaceRoot: activeProjectPath || undefined,
+          message: rawUserText,
+          mode: 'follow_up',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.success === false) {
+        // Fallback to local queue dispatch if backend has no active session
+        setQueuedMessages((prev) =>
+          prev.map((q) => (q.id === optimisticId ? { ...q, fromServer: false } : q))
+        );
+        showToast('Ditambahkan ke antrean lokal');
+        return;
+      }
+      showToast('Pesan ditambahkan ke antrean agen');
+      fetchAgentState();
+    } catch {
+      setQueuedMessages((prev) =>
+        prev.map((q) => (q.id === optimisticId ? { ...q, fromServer: false } : q))
+      );
+      showToast('Ditambahkan ke antrean lokal');
+    }
+  };
+
+  const handlePromoteQueuedMessage = async (item, index) => {
+    if (!item) return;
+    if (item.fromServer) {
+      setQueuedMessages((prev) => {
+        const sessionItems = prev.filter((q) => q.sessionId === activeSessionId);
+        const others = prev.filter((q) => q.sessionId !== activeSessionId);
+        const targetIdx = sessionItems.findIndex((q) => q.id === item.id);
+        if (targetIdx <= 0) return prev;
+        const reordered = [
+          sessionItems[targetIdx],
+          ...sessionItems.slice(0, targetIdx),
+          ...sessionItems.slice(targetIdx + 1),
+        ];
+        return [...others, ...reordered];
+      });
+      try {
+        await fetch('/api/agent/queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            action: 'promote',
+            index: typeof item.serverIndex === 'number' ? item.serverIndex : index,
+          }),
+        });
+        fetchAgentState();
+      } catch {
+        // keep optimistic order
+      }
+      return;
+    }
+    handleSendQueuedMessageNow(item.id);
+  };
+
+  const handleRemoveQueuedMessage = async (id, index, item = null) => {
+    const target = item || queuedMessages.find((q) => q.id === id);
     setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+    if (target?.fromServer) {
+      try {
+        await fetch('/api/agent/queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: activeSessionId,
+            workspaceRoot: activeProjectPath || undefined,
+            action: 'remove',
+            index: typeof target.serverIndex === 'number' ? target.serverIndex : index,
+          }),
+        });
+        fetchAgentState();
+      } catch {
+        // optimistic removal already applied
+      }
+    }
   };
 
   const handleEditQueuedMessage = (id) => {
@@ -3546,7 +4557,7 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
       return () => clearTimeout(timer);
     }
     if (skipAutoQueueRef.current) return;
-    const nextItem = queuedMessages.find((q) => q.sessionId === activeSessionId);
+    const nextItem = queuedMessages.find((q) => q.sessionId === activeSessionId && !q.fromServer);
     if (!nextItem) return;
     const timer = setTimeout(() => {
       setQueuedMessages((prev) => prev.filter((q) => q.id !== nextItem.id));
@@ -3659,6 +4670,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
         onDeleteSession={handleDeleteSession}
+        onDeleteProject={handleDeleteProject}
+        onShowToast={showToast}
         onOpenSettings={() => setIsSettingsOpen(true)}
         soundEnabled={soundEnabled}
         onToggleSound={() => setSoundEnabled((prev) => !prev)}
@@ -3729,8 +4742,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 type="button"
                 className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
                 onClick={() => setIsSideQuestionOpen((prev) => !prev)}
-                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
-                aria-label="Buka atau tutup Side Question"
+                title="Panel Workspace (Review, Open File, Terminal, Side Question)"
+                aria-label="Buka atau tutup Panel Workspace"
               >
                 <PanelRight size={14} />
               </button>
@@ -3793,6 +4806,157 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
             </div>
 
             <div className="header-simple-right">
+              {currentView === 'chat' && (
+                <div className="header-engine-wrap" ref={engineMenuRef}>
+                  <button
+                    type="button"
+                    className={`header-engine-pill ${isEngineMenuOpen ? 'is-open' : ''} ${agentState?.goal?.active || agentState?.goal?.status === 'running' ? 'has-goal' : ''}`}
+                    onClick={() => {
+                      setIsEngineMenuOpen((prev) => {
+                        const next = !prev;
+                        if (next) fetchAgentState();
+                        return next;
+                      });
+                    }}
+                    title="Konteks & Aksi Mesin Agen"
+                    aria-label="Konteks dan aksi mesin agen"
+                    aria-expanded={isEngineMenuOpen}
+                  >
+                    <Zap size={12} />
+                    <span>
+                      {typeof agentState?.contextPercent === 'number'
+                        ? `ctx ${Math.round(agentState.contextPercent)}%`
+                        : 'Engine'}
+                    </span>
+                    {(agentState?.goal?.active || agentState?.goal?.status === 'running') && (
+                      <span className="header-engine-goal-dot" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {isEngineMenuOpen && (
+                    <div className="header-engine-popover" role="menu">
+                      <div className="header-engine-pop-head">
+                        <span className="header-engine-pop-title">Agent Engine</span>
+                        {agentState && (
+                          <span className="header-engine-pop-meta">
+                            {typeof agentState.contextPercent === 'number'
+                              ? `${Math.round(agentState.contextPercent)}% ctx`
+                              : 'Aktif'}
+                            {typeof agentState.totalTokens === 'number' && agentState.totalTokens > 0
+                              ? ` · ${agentState.totalTokens.toLocaleString()} tok`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="header-engine-pop-actions">
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('compact')}
+                        >
+                          <Minimize2 size={13} />
+                          <span>Compact Context</span>
+                          <kbd>/compact</kbd>
+                        </button>
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('handoff')}
+                        >
+                          <ArrowRightLeft size={13} />
+                          <span>Handoff Sesi Baru</span>
+                          <kbd>/handoff</kbd>
+                        </button>
+                        <button
+                          type="button"
+                          className="header-engine-pop-item"
+                          disabled={engineBusy}
+                          onClick={() => runAgentPowerCommand('fork')}
+                        >
+                          <GitFork size={13} />
+                          <span>Fork Percakapan</span>
+                          <kbd>/fork</kbd>
+                        </button>
+                      </div>
+
+                      <div className="header-engine-goal-box">
+                        <div className="header-engine-goal-label">
+                          <Target size={12} />
+                          <span>Autonomous Goal</span>
+                        </div>
+                        {agentState?.goal && (agentState.goal.active || agentState.goal.status === 'running' || agentState.goal.status === 'paused') ? (
+                          <div className="header-engine-goal-active">
+                            <p className="header-engine-goal-desc">
+                              {agentState.goal.target || agentState.goal.description || agentState.goal.goal || 'Goal aktif berjalan'}
+                            </p>
+                            <div className="header-engine-goal-btns">
+                              {agentState.goal.status === 'paused' ? (
+                                <button
+                                  type="button"
+                                  className="header-engine-goal-btn"
+                                  disabled={engineBusy}
+                                  onClick={() => runAgentPowerCommand('goal', 'resume')}
+                                >
+                                  <Play size={11} />
+                                  <span>Resume</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="header-engine-goal-btn"
+                                  disabled={engineBusy}
+                                  onClick={() => runAgentPowerCommand('goal', 'pause')}
+                                >
+                                  <Pause size={11} />
+                                  <span>Pause</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="header-engine-goal-btn is-danger"
+                                disabled={engineBusy}
+                                onClick={() => runAgentPowerCommand('goal', 'drop')}
+                              >
+                                <X size={11} />
+                                <span>Drop</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <form
+                            className="header-engine-goal-form"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const target = goalInput.trim();
+                              if (!target) return;
+                              runAgentPowerCommand('goal', target);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="header-engine-goal-input"
+                              placeholder="Target /goal..."
+                              value={goalInput}
+                              onChange={(e) => setGoalInput(e.target.value)}
+                            />
+                            <button
+                              type="submit"
+                              className="header-engine-goal-start"
+                              disabled={!goalInput.trim() || engineBusy}
+                            >
+                              Mulai
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {currentView === 'chat' && messages.length > 0 && (
                 <>
                   <button
@@ -3827,8 +4991,8 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                 type="button"
                 className={`nav-icon-simple ${isSideQuestionOpen ? 'is-active' : ''}`}
                 onClick={() => setIsSideQuestionOpen((prev) => !prev)}
-                title="Side Question (/btw) — Tanya tanpa mengganggu agen"
-                aria-label="Buka atau tutup Side Question"
+                title="Panel Workspace (Review, Open File, Terminal, Side Question)"
+                aria-label="Buka atau tutup Panel Workspace"
               >
                 <PanelRight size={14} />
               </button>
@@ -3930,9 +5094,91 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           </div>
         ) : (
           <div className={`chat-workspace-split ${isSideQuestionOpen ? 'has-side-pane' : ''}`}>
-            <div className="chat-primary-column">
+            <div className={`chat-primary-column ${reasoningTier === 'max' ? 'is-max-tier' : ''} ${isMaxImpact ? 'is-max-impact' : ''}`}>
+            {/* Cosmic Blue Pixel Wave Beam + Impact Flash rising from input when Max tier is selected */}
+            {reasoningTier === 'max' && (
+              <div className="max-wave-stage" aria-hidden="true">
+                <div className="max-wave-ambient" />
+                {maxWaveNonce > 0 && (
+                  <>
+                    <MaxPixelWaveOverlay triggerNonce={maxWaveNonce} />
+                    <div key={maxWaveNonce} className="max-wave-flash" />
+                  </>
+                )}
+              </div>
+            )}
+            {/* Floating Overview Card on Wide / Fullscreen View when Chat has messages & Right Pane is Closed */}
+            {currentView === 'chat' && messages.length > 0 && !isSideQuestionOpen && (
+              <aside className="ag-overview-card" aria-label="Workspace Overview">
+                <div className="ag-overview-head">
+                  <span>Overview</span>
+                </div>
+                <div className="ag-overview-list">
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('review')}
+                  >
+                    <FileDiff size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Review</span>
+                    {overviewGitStats && (overviewGitStats.additions > 0 || overviewGitStats.deletions > 0) && (
+                      <span className="ag-overview-diff">
+                        <span className="is-add">+{overviewGitStats.additions}</span>{' '}
+                        <span className="is-del">-{overviewGitStats.deletions}</span>
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('files')}
+                  >
+                    <FileText size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Files</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('terminal')}
+                  >
+                    <Terminal size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Terminal</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-overview-row"
+                    onClick={() => openRightPaneTo('btw')}
+                  >
+                    <MessageSquarePlus size={15} className="ag-overview-icon" />
+                    <span className="ag-overview-label">Side Question</span>
+                  </button>
+                </div>
+                <div className="ag-overview-divider" />
+                <button
+                  type="button"
+                  className="ag-overview-footer-row"
+                  onClick={() => openRightPaneTo('subagents')}
+                >
+                  <span>Subagents</span>
+                  <span className="ag-overview-count">{workspaceBackgroundTasks.length}</span>
+                </button>
+                <div className="ag-overview-divider" />
+                <button
+                  type="button"
+                  className="ag-overview-footer-row"
+                  onClick={() => openRightPaneTo('launcher')}
+                >
+                  <span>Background Tasks</span>
+                  <span className="ag-overview-count">{workspaceBackgroundTasks.length}</span>
+                </button>
+              </aside>
+            )}
             {/* Message Stream or Unified Spatial Hero (Seamless shared elements) */}
-            <div className={`messages-container ${(messages.length === 0 || currentView === 'dashboard') ? 'is-empty' : ''}`}>
+            <div
+              ref={messagesContainerRef}
+              onScroll={handleMessagesScroll}
+              className={`messages-container ${(messages.length === 0 || currentView === 'dashboard') ? 'is-empty' : ''}`}
+            >
               {(messages.length === 0 || currentView === 'dashboard') ? (
                 /* Unified Hero Container (Persists seamlessly across Dashboard & Chat) */
                 <div className={`welcome-hero-container ${currentView === 'dashboard' ? 'is-dashboard-mode' : 'is-chat-mode'}`}>
@@ -4112,53 +5358,138 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                           </div>
                         ) : (
                           <div className="ai-message-wrapper">
-                            {Array.isArray(msg.timeline) && msg.timeline.length > 0 ? (
-                              <div className="agent-timeline">
-                                {msg.timeline.map((item) =>
-                                  item.kind === 'thought' ? (
-                                    <ThoughtBlock
-                                      key={item.id}
-                                      thought={item.thought}
-                                      isStreaming={Boolean(item.isStreaming && isGenerating && isStreamingThis)}
-                                      durationMs={item.durationMs}
-                                      startedAt={item.startedAt}
-                                    />
-                                  ) : (
+                            {(() => {
+                              const isActivelyStreamingMsg = Boolean(isGenerating && isStreamingThis);
+                              const rawTimeline = Array.isArray(msg.timeline) ? msg.timeline : [];
+                              const rawToolCalls = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
+                              const hasWorkItems =
+                                rawTimeline.some((i) => i.kind === 'thought' || i.kind === 'tool') ||
+                                rawToolCalls.length > 0;
+                              const isWorkedExpanded = Boolean(expandedWorkedMap[msg.id]);
+
+                              // Separate trailing final text from collapsible work steps once done
+                              let workTimeline = rawTimeline;
+                              let finalAnswerContent = msg.content || '';
+                              if (!isActivelyStreamingMsg && hasWorkItems && rawTimeline.length > 0) {
+                                const lastTl = rawTimeline[rawTimeline.length - 1];
+                                if (lastTl && lastTl.kind === 'text' && lastTl.text && lastTl.text.trim()) {
+                                  workTimeline = rawTimeline.slice(0, -1);
+                                  finalAnswerContent = lastTl.text;
+                                }
+                              }
+
+                              const renderTimelineItems = (items) => (
+                                <div className="agent-timeline">
+                                  {items.map((item, tIdx) =>
+                                    item.kind === 'thought' ? (
+                                      <ThoughtBlock
+                                        key={item.id}
+                                        thought={item.thought}
+                                        isStreaming={Boolean(item.isStreaming && isActivelyStreamingMsg)}
+                                        durationMs={item.durationMs}
+                                        startedAt={item.startedAt}
+                                      />
+                                    ) : item.kind === 'text' ? (
+                                      <div key={item.id} className="agent-timeline-text">
+                                        <FormattedMessage
+                                          content={item.text}
+                                          isStreaming={Boolean(isActivelyStreamingMsg && tIdx === items.length - 1)}
+                                        />
+                                      </div>
+                                    ) : (
+                                      <ToolCallBlock
+                                        key={item.id}
+                                        toolCall={item.toolCall}
+                                        onApprove={handleApproveTool}
+                                        onReject={handleRejectTool}
+                                        onChooseOption={handleChooseOption}
+                                        onOpenSubagents={openSubagentsPane}
+                                        onOpenFile={handleOpenFileInPane}
+                                      />
+                                    )
+                                  )}
+                                </div>
+                              );
+
+                              const renderLegacyTools = () => (
+                                <div className="agent-timeline agent-tool-calls-container">
+                                  {rawToolCalls.map((tc) => (
                                     <ToolCallBlock
-                                      key={item.id}
-                                      toolCall={item.toolCall}
+                                      key={tc.id}
+                                      toolCall={tc}
                                       onApprove={handleApproveTool}
                                       onReject={handleRejectTool}
                                       onChooseOption={handleChooseOption}
+                                      onOpenSubagents={openSubagentsPane}
+                                      onOpenFile={handleOpenFileInPane}
                                     />
-                                  )
-                                )}
-                              </div>
-                            ) : Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 ? (
-                              <div className="agent-timeline agent-tool-calls-container">
-                                {msg.toolCalls.map((tc) => (
-                                  <ToolCallBlock
-                                    key={tc.id}
-                                    toolCall={tc}
-                                    onApprove={handleApproveTool}
-                                    onReject={handleRejectTool}
-                                    onChooseOption={handleChooseOption}
-                                  />
-                                ))}
-                              </div>
-                            ) : null}
-                            {msg.content === '' ? (
-                              isGenerating &&
-                              isStreamingThis &&
-                              !(Array.isArray(msg.timeline) && msg.timeline.some((i) => (i.kind === 'thought' && i.isStreaming) || (i.kind === 'tool' && (i.toolCall?.status === 'running' || i.toolCall?.status === 'waiting_approval' || i.toolCall?.status === 'waiting_choice')))) ? (
-                                <ThinkingIndicator
-                                  model={msg.model || selectedModel}
-                                  reasoningTier={msg.reasoningTier || reasoningTier}
-                                />
-                              ) : null
-                            ) : (
-                              <>
-                                <FormattedMessage content={msg.content} isStreaming={isStreamingThis} />
+                                  ))}
+                                </div>
+                              );
+
+                              const hasLiveTimelineText =
+                                isActivelyStreamingMsg &&
+                                rawTimeline.some((i) => i.kind === 'text' && i.text && i.text.trim());
+                              const hasActiveTimelineStep = rawTimeline.some(
+                                (i) =>
+                                  (i.kind === 'thought' && i.isStreaming) ||
+                                  (i.kind === 'tool' &&
+                                    (i.toolCall?.status === 'running' ||
+                                      i.toolCall?.status === 'waiting_approval' ||
+                                      i.toolCall?.status === 'waiting_choice'))
+                              );
+
+                              return (
+                                <>
+                                  {isActivelyStreamingMsg ? (
+                                    rawTimeline.length > 0
+                                      ? renderTimelineItems(rawTimeline)
+                                      : rawToolCalls.length > 0
+                                      ? renderLegacyTools()
+                                      : null
+                                  ) : hasWorkItems ? (
+                                    <div className="ag-worked-section">
+                                      <button
+                                        type="button"
+                                        className={`ag-worked-toggle ${isWorkedExpanded ? 'is-expanded' : ''}`}
+                                        onClick={() =>
+                                          setExpandedWorkedMap((prev) => ({
+                                            ...prev,
+                                            [msg.id]: !prev[msg.id],
+                                          }))
+                                        }
+                                        aria-expanded={isWorkedExpanded}
+                                      >
+                                        <span>{formatWorkedDuration(msg)}</span>
+                                        <ChevronRight size={14} className="ag-worked-chevron" />
+                                      </button>
+                                      {isWorkedExpanded && (
+                                        <div className="ag-worked-body">
+                                          {workTimeline.length > 0
+                                            ? renderTimelineItems(workTimeline)
+                                            : rawToolCalls.length > 0
+                                            ? renderLegacyTools()
+                                            : null}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : null}
+
+                                  {finalAnswerContent === '' && !hasLiveTimelineText ? (
+                                    isActivelyStreamingMsg && !hasActiveTimelineStep ? (
+                                      <ThinkingIndicator
+                                        model={msg.model || selectedModel}
+                                        reasoningTier={msg.reasoningTier || reasoningTier}
+                                      />
+                                    ) : null
+                                  ) : (
+                                    <>
+                                      {!hasLiveTimelineText && finalAnswerContent && (
+                                        <FormattedMessage
+                                          content={finalAnswerContent}
+                                          isStreaming={isStreamingThis}
+                                        />
+                                      )}
                                 {msg.role === 'assistant' &&
                                   index === messages.length - 1 &&
                                   !isGenerating &&
@@ -4219,14 +5550,32 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                                       return null;
                                     })()
                                   )}
-                              </>
-                            )}
+                                    </>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         )}
                       </div>
 
+                      {/* Retry bar when the last message is a user prompt without a reply */}
+                      {msg.role === 'user' && isLast && !isGenerating && (
+                        <div className="message-actions-bar user-retry-bar">
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            onClick={() => handleSendMessage(msg.content)}
+                            title="Kirim ulang pertanyaan ini"
+                          >
+                            <RotateCcw size={12} />
+                            <span>Ulangi</span>
+                          </button>
+                        </div>
+                      )}
+
                       {/* Action Bar for AI Message */}
-                      {msg.role === 'assistant' && msg.content !== '' && (
+                      {msg.role === 'assistant' && (msg.content !== '' || msg.aborted) && (
                         <div className="message-actions-bar">
                           {msg.isVisionTask && (
                             <span
@@ -4237,34 +5586,36 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
                               <span>Vision · {msg.model?.includes('::') ? msg.model.split('::')[1] : msg.model}</span>
                             </span>
                           )}
-                          <button
-                            type="button"
-                            className="msg-action-btn"
-                            onClick={() => handleCopyMessage(msg.id, msg.content)}
-                            title="Salin jawaban"
-                          >
-                            {copiedMsgId === msg.id ? (
-                              <>
-                                <Check size={12} />
-                                <span>Tersalin</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy size={12} />
-                                <span>Salin</span>
-                              </>
-                            )}
-                          </button>
+                          {msg.content !== '' && (
+                            <button
+                              type="button"
+                              className="msg-action-btn"
+                              onClick={() => handleCopyMessage(msg.id, msg.content)}
+                              title="Salin jawaban"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <Check size={12} />
+                                  <span>Tersalin</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={12} />
+                                  <span>Salin</span>
+                                </>
+                              )}
+                            </button>
+                          )}
 
                           {isLast && !isGenerating && (
                             <button
                               type="button"
                               className="msg-action-btn"
                               onClick={handleRegenerate}
-                              title="Buat ulang"
+                              title={msg.aborted ? 'Ulangi respon yang dihentikan' : 'Buat ulang'}
                             >
                               <RotateCcw size={12} />
-                              <span>Buat Ulang</span>
+                              <span>{msg.aborted ? 'Ulangi' : 'Buat Ulang'}</span>
                             </button>
                           )}
                         </div>
@@ -4320,8 +5671,11 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
           onChoosePromptOption={handleChooseOption}
           queuedMessages={queuedMessages.filter((q) => q.sessionId === activeSessionId)}
           onSendQueuedNow={handleSendQueuedMessageNow}
+          onPromoteQueued={handlePromoteQueuedMessage}
           onEditQueued={handleEditQueuedMessage}
           onRemoveQueued={handleRemoveQueuedMessage}
+          onSteer={handleSteerAgent}
+          onQueueMessage={handleQueueAgentMessage}
         />
 
         {/* Ambient Voice Calling Overlay with Equalizer Wave Visualizer */}
@@ -4369,33 +5723,25 @@ PANDUAN KOMUNIKASI LISAN (VOICE CALL):
         />
             </div>
 
-            {isSideQuestionOpen && (
-              <SideQuestionPane
-                topics={btwTopics}
-                activeTopicId={activeBtwTopicId}
-                onSelectTopic={(id) => setActiveBtwTopicId(id)}
-                onNewTopic={() => setActiveBtwTopicId(null)}
-                onDeleteTopic={(id) => {
-                  setBtwTopics((prev) => {
-                    const next = prev.filter((t) => t.id !== id);
-                    if (activeBtwTopicId === id) {
-                      setActiveBtwTopicId(next[0]?.id || null);
-                    }
-                    return next;
-                  });
-                }}
-                onClose={() => setIsSideQuestionOpen(false)}
-                onSendQuestion={handleSendBtwQuestion}
-                onCancelQuestion={handleCancelBtw}
-                onInjectToMain={(answer) => {
-                  setInput((prev) => (prev ? `${prev}\n\n${answer}` : answer));
-                  setCurrentView('chat');
-                  showToast('Jawaban disisipkan ke kotak input utama');
-                }}
-                isStreaming={isBtwStreaming}
-                streamingTopicId={streamingBtwTopicId}
+            <ErrorBoundary variant="panel" title="Panel Workspace">
+              <WorkspaceSidePane
+                isOpen={isSideQuestionOpen}
+                width={btwPaneWidth}
+                onResizeWidth={handleBtwWidthChange}
+                onClose={handleCloseRightPane}
+                sessionId={activeSessionId}
+                workspaceRoot={activeProjectPath}
+                requestedTab={rightPaneTabRequest.tab}
+                requestedTabNonce={rightPaneTabRequest.nonce}
+                requestedFile={rightPaneFileRequest.file}
+                requestedFileNonce={rightPaneFileRequest.nonce}
+                subagentSwarms={subagentSwarms}
+                backgroundTasks={workspaceBackgroundTasks}
+                onCopyText={handleCopyToClipboard}
+                onShowToast={showToast}
+                btwProps={workspaceBtwProps}
               />
-            )}
+            </ErrorBoundary>
           </div>
         )}
         </Suspense>

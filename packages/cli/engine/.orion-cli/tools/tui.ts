@@ -111,7 +111,7 @@ function loadVt() {
 	vtApi ??= import("kitty-vt-wasm").catch((error) => {
 		vtApi = null;
 		throw new Error(
-			`screen emulation needs kitty-vt-wasm — run \`bun install\` in .omp/tools (${error})`,
+			`screen emulation needs kitty-vt-wasm — run \`bun install\` in .orion-cli/tools (${error})`,
 		);
 	});
 	return vtApi;
@@ -198,7 +198,7 @@ async function loadCanvas() {
 		mod = await import("@napi-rs/canvas");
 	} catch (error) {
 		throw new Error(
-			`shot needs @napi-rs/canvas — run \`bun install\` in .omp/tools (${error})`,
+			`shot needs @napi-rs/canvas — run \`bun install\` in .orion-cli/tools (${error})`,
 		);
 	}
 	const families = mod.GlobalFonts.families.map((entry) => entry.family);
@@ -1076,7 +1076,7 @@ function ptyDimensions(cols: number, rows: number): PtyDimensions {
 /**
  * Runtime for `file` entries. In the compiled binary `process.execPath` is omp,
  * which would take the entry path as its first prompt, so run the `bun` on PATH
- * (the one `bun install --cwd .omp/tools` needs). Not `BUN_BE_BUN=1`: the child
+ * (the one `bun install --cwd .orion-cli/tools` needs). Not `BUN_BE_BUN=1`: the child
  * would pass it to every command it runs, turning an `omp` there into Bun.
  */
 function bunRuntime(): string {

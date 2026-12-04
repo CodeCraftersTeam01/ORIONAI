@@ -13,10 +13,18 @@ import { type Accessor, computed, type JSXNode, Show, type Signal, signal } from
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { VersionUpdate } from "../../modes/view-model/prompt/welcome";
 import "../styles/welcome";
-import { INTRO_MS } from "./logo";
+import { INTRO_MS, type MascotGaze, type MascotMood } from "./logo";
 import { isNewTip, type TipKeyStyle, tipText } from "./tips";
 
 export type { VersionUpdate };
+
+/** Live interactive state for the Orion CLI mascot. */
+export type WelcomeMascot = {
+	readonly mood: MascotMood;
+	readonly gaze?: MascotGaze;
+	/** Keep repainting on the terminal clock (blinking, glances, antenna breathing, wave). */
+	readonly animate?: boolean;
+};
 
 /** Terminal look facts of the card. */
 export type WelcomeLook = {
@@ -28,6 +36,8 @@ export type WelcomeLook = {
 	readonly tip?: TspText;
 	/** The tip is a `[NEW]` one (a rainbow tag follows it). */
 	readonly isNew?: boolean;
+	/** Interactive mascot expression & animation flags. */
+	readonly mascot?: WelcomeMascot;
 };
 
 /** Download percent, floored so 100% means every byte arrived. */
@@ -59,6 +69,10 @@ export interface WelcomeProps {
 	readonly keys: Accessor<TipKeyStyle>;
 	/** Terminal-clock ms the intro started; null at rest. */
 	readonly introStart: Accessor<number | null>;
+	/** Optional live interactive mascot state (typing, thinking, poke, idle animation). */
+	readonly mascot?: Accessor<WelcomeMascot | undefined>;
+	/** Optional click handler to poke/interact with the mascot. */
+	readonly onPoke?: () => void;
 }
 
 export function Welcome(props: WelcomeProps): JSXNode {
@@ -69,15 +83,24 @@ export function Welcome(props: WelcomeProps): JSXNode {
 	const look = (): WelcomeLook => {
 		const tip = props.tip();
 		const text = body();
+		const mascot = props.mascot?.();
 		return {
 			version: props.version(),
 			update: props.update(),
 			introStart: props.introStart(),
 			...(tip !== undefined && text !== undefined ? { tip: text, isNew: isNewTip(tip) } : {}),
+			...(mascot !== undefined ? { mascot } : {}),
 		};
 	};
 	return (
-		<card role="omp.welcome" term={look}>
+		<card
+			role="omp.welcome"
+			term={look}
+			actions={props.onPoke ? { click: "mascot.poke" } : undefined}
+			onAction={props.onPoke ? (action: string) => {
+				if (action === "mascot.poke") props.onPoke?.();
+			} : undefined}
+		>
 			<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
 				<image key="logo" role="omp.welcome.logo" builtin="omp" alt="orion" w={128} />
 				<col key="mark" role="omp.welcome.mark">
@@ -129,23 +152,31 @@ export function Welcome(props: WelcomeProps): JSXNode {
  * after {@link INTRO_MS}; a card built with an intro due stays {@link live}
  * until the intro played or was skipped.
  */
+const POKE_DURATION_MS = 1800;
+
 export class WelcomeModel {
 	readonly version: Signal<string>;
 	readonly update = signal<VersionUpdate | null>(null);
 	readonly introStart = signal<number | null>(null);
+	/** Active poke reaction mood ("happy" | "wink") when user clicks the mascot, or null at rest. */
+	readonly pokeMood = signal<"happy" | "wink" | null>(null);
 	/** An intro is due: whoever owns startup will {@link playIntro} or {@link skipIntro}. */
 	readonly #introDue: Signal<boolean>;
+	readonly #interactive: Accessor<boolean>;
 	#timer: Timer | undefined;
+	#pokeTimer: Timer | undefined;
+	#pokeCount = 0;
 
 	/**
-	 * Whether the card may still change: an intro is due or playing. Its transcript block holds
-	 * its settle meanwhile, so a terminal keeps repainting it instead of retiring it to history.
+	 * Whether the card may still change: an intro is due or playing, or interactive mascot animation is active.
+	 * Its transcript block holds its settle meanwhile, so a terminal keeps repainting it instead of retiring it to history.
 	 */
-	readonly live: Accessor<boolean> = () => this.#introDue() || this.introStart() !== null;
+	readonly live: Accessor<boolean> = () => this.#introDue() || this.introStart() !== null || this.#interactive();
 
-	constructor(version: string, options?: { readonly intro?: boolean }) {
+	constructor(version: string, options?: { readonly intro?: boolean; readonly interactive?: Accessor<boolean> }) {
 		this.version = signal(version);
 		this.#introDue = signal(options?.intro === true);
+		this.#interactive = options?.interactive ?? (() => false);
 	}
 
 	/** Play the intro from `now` (terminal clock); replays when already playing. */
@@ -155,6 +186,18 @@ export class WelcomeModel {
 		this.introStart.set(now);
 		this.#introDue.set(false);
 		this.#timer = setTimeout(() => this.stopIntro(), INTRO_MS);
+	}
+
+	/** Poke/click the Orion mascot: cycles happy wave & playful wink + triggers a fresh shine sweep. */
+	poke(now = Date.now()): void {
+		clearTimeout(this.#pokeTimer);
+		this.#pokeCount += 1;
+		this.pokeMood.set(this.#pokeCount % 2 === 1 ? "happy" : "wink");
+		this.playIntro(now);
+		this.#pokeTimer = setTimeout(() => {
+			this.pokeMood.set(null);
+			this.#pokeTimer = undefined;
+		}, POKE_DURATION_MS);
 	}
 
 	/** Settle on the resting logo now. */

@@ -662,13 +662,37 @@ router.get('/suggestions', (req, res) => {
 // SESSION MANAGEMENT & SYNCHRONIZATION ROUTES
 // ==========================================
 
-// GET /api/chat/sessions (Retrieve all sessions & active session ID)
+// GET /api/chat/sessions (Retrieve all sessions & active session ID; ?summary=1 omits messages)
 router.get('/sessions', (req, res) => {
   try {
     const data = getAllSessions();
+    const isSummary = req.query.summary === '1' || req.query.summary === 'true';
+    const rawSessions = data.sessions || [];
+    const sessions = isSummary
+      ? rawSessions.map((s) => {
+          const msgs = Array.isArray(s.messages) ? s.messages : [];
+          const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+          const preview = typeof lastMsg?.content === 'string'
+            ? lastMsg.content.replace(/\s+/g, ' ').trim()
+            : '';
+          return {
+            id: s.id,
+            title: s.title,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            workspaceRoot: s.workspaceRoot ?? s.projectPath ?? null,
+            projectPath: s.projectPath ?? s.workspaceRoot ?? null,
+            projectName: s.projectName ?? null,
+            source: s.source || 'web',
+            cliSessionPath: s.cliSessionPath ?? s.cliSessionFile ?? null,
+            messageCount: msgs.length,
+            lastMessagePreview: preview.length > 140 ? `${preview.slice(0, 140)}…` : preview,
+          };
+        })
+      : rawSessions;
     res.json({
       success: true,
-      sessions: data.sessions || [],
+      sessions,
       activeSessionId: data.activeSessionId || null,
       updatedAt: data.updatedAt || Date.now(),
     });
@@ -676,6 +700,86 @@ router.get('/sessions', (req, res) => {
     logger.error(`Error getting sessions: ${err.message}`, { error: err.message }, 'API', 'errors');
     res.status(500).json({ success: false, message: 'Gagal memuat sesi obrolan.' });
   }
+});
+
+// GET /api/chat/events (SSE stream notifying clients when CLI or web sessions change on disk)
+router.get('/events', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  let closed = false;
+  let debounceTimer = null;
+  const watchers = [];
+
+  const emitUpdate = () => {
+    if (closed || res.writableEnded) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (closed || res.writableEnded) return;
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'sessions_updated', ts: Date.now() })}\n\n`);
+        if (typeof res.flush === 'function') res.flush();
+      } catch {}
+    }, 300);
+  };
+
+  const cliSessionsDir = path.join(os.homedir(), '.orion-cli', 'agent', 'sessions');
+  if (fs.existsSync(cliSessionsDir)) {
+    try {
+      watchers.push(fs.watch(cliSessionsDir, { recursive: true }, emitUpdate));
+    } catch {
+      try {
+        watchers.push(fs.watch(cliSessionsDir, emitUpdate));
+      } catch {}
+    }
+  }
+
+  ensureConfigDir();
+  try {
+    watchers.push(
+      fs.watch(orionConfigDir, (_eventType, filename) => {
+        if (!filename || filename === 'sessions.json') emitUpdate();
+      })
+    );
+  } catch {
+    const sessionsFilePath = path.join(orionConfigDir, 'sessions.json');
+    if (fs.existsSync(sessionsFilePath)) {
+      try {
+        watchers.push(fs.watch(sessionsFilePath, emitUpdate));
+      } catch {}
+    }
+  }
+
+  const keepAliveInterval = setInterval(() => {
+    if (closed || res.writableEnded) {
+      clearInterval(keepAliveInterval);
+      return;
+    }
+    try {
+      res.write(': keep-alive\n\n');
+      if (typeof res.flush === 'function') res.flush();
+    } catch {
+      clearInterval(keepAliveInterval);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    closed = true;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    clearInterval(keepAliveInterval);
+    for (const w of watchers) {
+      try {
+        w.close();
+      } catch {}
+    }
+  });
 });
 
 // POST /api/chat/sessions (Sync all sessions from View)

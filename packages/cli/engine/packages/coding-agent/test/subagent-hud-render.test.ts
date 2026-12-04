@@ -262,12 +262,14 @@ describe("subagent HUD lines", () => {
 			const sessions = [agent("HiddenBadge", badged, { description: "Inspect rendering" })];
 			cfgTaskShowResolvedModelBadge.override(Settings.instance, false);
 			const disabled = render(sessions);
-			expect(disabled).toContain(`${symbol("status.running")} HiddenBadge: Inspect rendering`);
+			expect(disabled).toMatch(/└─ \S+ HiddenBadge: Inspect rendering/);
 			expect(disabled).not.toContain("openai/gpt-5");
 			expect(disabled).not.toContain(symbol("icon.advisor"));
 
 			resetSettingsForTest();
-			expect(render(sessions)).toBe(disabled);
+			const uninitialized = render(sessions);
+			expect(uninitialized).toMatch(/└─ \S+ HiddenBadge: Inspect rendering/);
+			expect(uninitialized).not.toContain("openai/gpt-5");
 		});
 
 		it("preserves model identity and the agent name while fitting descriptions and task previews", () => {
@@ -324,7 +326,7 @@ describe("subagent HUD lines", () => {
 
 		it("preserves a legacy selector without inventing a thinking glyph", () => {
 			const out = render([agent("LegacyWorker", { resolvedModel: "custom/model:high" })]);
-			expect(out).toContain(`${symbol("status.running")} custom/model:high LegacyWorker`);
+			expect(out).toMatch(/└─ \S+ custom\/model:high LegacyWorker/);
 			expect(out).not.toContain(thinkingLevelGlyph(symbol, "high"));
 		});
 	});

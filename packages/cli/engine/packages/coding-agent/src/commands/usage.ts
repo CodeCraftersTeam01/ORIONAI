@@ -15,7 +15,7 @@ export default class Usage extends Command {
 			options: ["invalidate", "clients", "accounts", "reset"],
 		}),
 		target: Args.string({
-			description: "Saved reset to spend with `reset`: <provider>/<credential id> as `omp usage reset` lists it",
+			description: "Saved reset to spend with `reset`: <provider>/<credential id> as `orion usage reset` lists it",
 			required: false,
 		}),
 	};
@@ -44,15 +44,15 @@ export default class Usage extends Command {
 	};
 
 	static examples = [
-		"# Detailed per-account usage breakdown across all providers\n  omp usage",
-		"# Only Anthropic accounts\n  omp usage --provider anthropic",
-		"# Redact account identifiers for screenshots\n  omp usage --redact",
-		"# Machine-readable output\n  omp usage --json",
-		"# Usage-limit trend over the last 30 days\n  omp usage --history --days 30",
-		"# Per-client token burn (which machine/app spent what) over the last 30 days\n  omp usage clients --days 30",
-		"# OAuth identity keys for task.agentAccountPools (no tokens)\n  omp usage accounts",
-		"# Saved Codex and Claude rate-limit resets per account, with each account's credential id\n  omp usage reset",
-		"# Spend one saved reset on a listed account\n  omp usage reset codex/3",
+		"# Detailed per-account usage breakdown across all providers\n  orion usage",
+		"# Only Anthropic accounts\n  orion usage --provider anthropic",
+		"# Redact account identifiers for screenshots\n  orion usage --redact",
+		"# Machine-readable output\n  orion usage --json",
+		"# Usage-limit trend over the last 30 days\n  orion usage --history --days 30",
+		"# Per-client token burn (which machine/app spent what) over the last 30 days\n  orion usage clients --days 30",
+		"# OAuth identity keys for task.agentAccountPools (no tokens)\n  orion usage accounts",
+		"# Saved Codex and Claude rate-limit resets per account, with each account's credential id\n  orion usage reset",
+		"# Spend one saved reset on a listed account\n  orion usage reset codex/3",
 		"# Invalidate cached usage reports for all providers\n  omp usage invalidate",
 		"# Invalidate cached usage reports for a specific provider\n  omp usage invalidate --provider anthropic",
 	];

@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { GitBranch, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
+import { Check, X, Loader2, ChevronDown, ChevronRight, GitBranch } from 'lucide-react';
 
 function buildWorkersFromArgs(args, status) {
   if (!args || typeof args !== 'object') return null;
@@ -8,12 +8,15 @@ function buildWorkersFromArgs(args, status) {
 
   const workers = tasks.map((t, i) => ({
     index: i,
-    id: t?.name || `agent-${String(i + 1).padStart(3, '0')}`,
+    id: t?.name || `agent-${i + 1}`,
     agent: t?.agent || 'task',
     status: status === 'completed' ? 'completed' : status === 'error' ? 'failed' : 'running',
     isolated: Boolean(t?.isolated ?? args.isolated),
     assignment: t?.task || t?.description || '',
     currentTool: null,
+    currentToolArgs: null,
+    currentToolIntent: null,
+    recentTools: [],
     lastIntent: null,
     stage: null,
     completionPercent: status === 'completed' ? 100 : null,
@@ -25,9 +28,8 @@ function buildWorkersFromArgs(args, status) {
     worktree: null,
   }));
 
-  const rawTitle = String(args.context || args.task || 'Orchestrating subagents').split('\n')[0].trim();
   return {
-    title: rawTitle.length > 72 ? `${rawTitle.slice(0, 72)}…` : rawTitle,
+    title: 'Subagents',
     total: workers.length,
     running: status === 'running' ? workers.length : 0,
     completed: status === 'completed' ? workers.length : 0,
@@ -37,41 +39,59 @@ function buildWorkersFromArgs(args, status) {
   };
 }
 
-function getWorkerSnippet(worker) {
-  if (worker.status === 'completed') {
-    const firstLine = String(worker.output || worker.lastIntent || 'Done').split('\n').map((l) => l.trim()).find(Boolean) || 'Done';
-    return firstLine.length > 42 ? `${firstLine.slice(0, 42)}…` : firstLine;
-  }
-  if (worker.status === 'failed' || worker.status === 'aborted') {
-    const err = worker.error || 'Failed';
-    return err.length > 42 ? `${err.slice(0, 42)}…` : err;
-  }
-  if (worker.stage) return worker.stage;
-  if (worker.lastIntent) return worker.lastIntent;
-  if (worker.currentTool) return `${worker.currentTool}…`;
-  if (worker.streamingKind === 'thinking') return '<think>…';
-  if (worker.streamingKind === 'text') return 'Writing report…';
-  if (worker.assignment) {
-    const line = String(worker.assignment).split('\n')[0].trim();
-    return line.length > 42 ? `${line.slice(0, 42)}…` : line;
-  }
-  return 'Queued…';
+function formatToolLabel(name) {
+  if (!name) return '';
+  const n = String(name).toLowerCase();
+  if (n === 'read_file') return 'read';
+  if (n === 'write_file') return 'write';
+  if (n === 'edit_file') return 'edit';
+  if (n === 'run_command') return 'bash';
+  if (n === 'grep_search') return 'grep';
+  if (n === 'find_files') return 'find';
+  return name;
 }
 
-function getWorkerBarFill(worker) {
-  if (worker.status === 'completed') return 100;
-  if (worker.status === 'failed' || worker.status === 'aborted') return 100;
-  if (typeof worker.completionPercent === 'number') {
-    return Math.max(12, Math.min(98, worker.completionPercent));
+function getWorkerLiveActivity(worker) {
+  if (worker.status === 'failed' || worker.status === 'aborted') {
+    return { tool: null, text: worker.error || 'Gagal' };
   }
-  if (worker.status === 'running') {
-    return Math.min(88, 18 + (worker.toolCount || 0) * 14);
+  if (worker.currentTool) {
+    return {
+      tool: formatToolLabel(worker.currentTool),
+      text: worker.currentToolArgs || worker.currentToolIntent || worker.lastIntent || '',
+    };
   }
-  return 8;
+  const recent = Array.isArray(worker.recentTools) ? worker.recentTools : [];
+  if (worker.status === 'completed') {
+    if (recent.length > 0) {
+      const last = recent[recent.length - 1];
+      return {
+        tool: formatToolLabel(last.rawTool || last.tool),
+        text: last.args || last.intent || 'Selesai',
+      };
+    }
+    const firstLine = String(worker.output || worker.lastIntent || 'Selesai')
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean);
+    return { tool: null, text: firstLine || 'Selesai' };
+  }
+  if (worker.stage) return { tool: null, text: worker.stage };
+  if (worker.lastIntent) return { tool: null, text: worker.lastIntent };
+  if (recent.length > 0) {
+    const last = recent[recent.length - 1];
+    return {
+      tool: formatToolLabel(last.rawTool || last.tool),
+      text: last.args || last.intent || '',
+    };
+  }
+  if (worker.streamingKind === 'text') return { tool: null, text: 'Menulis hasil…' };
+  if (worker.streamingKind === 'thinking') return { tool: null, text: 'Berpikir…' };
+  return { tool: null, text: 'Menunggu…' };
 }
 
 const AgentSwarmPanel = React.memo(function AgentSwarmPanel({ swarm, args, status }) {
-  const [selectedWorkerId, setSelectedWorkerId] = useState(null);
+  const [expandedId, setExpandedId] = useState(null);
 
   const data = useMemo(() => {
     if (swarm && Array.isArray(swarm.workers) && swarm.workers.length > 0) {
@@ -84,99 +104,115 @@ const AgentSwarmPanel = React.memo(function AgentSwarmPanel({ swarm, args, statu
 
   const isRunning = status === 'running' || data.running > 0;
   const doneCount = (data.completed || 0) + (data.failed || 0);
-  const overallPct = data.total > 0
-    ? Math.round((doneCount / data.total) * 100)
-    : isRunning ? 15 : 100;
-  const selectedWorker = selectedWorkerId
-    ? data.workers.find((w) => w.id === selectedWorkerId) || null
-    : null;
+  const pct = data.total > 0 ? Math.round((doneCount / data.total) * 100) : isRunning ? 0 : 100;
 
   return (
-    <div className={`ag-swarm-panel ${isRunning ? 'is-running' : 'is-done'}`}>
+    <div className="ag-swarm-panel">
       <div className="ag-swarm-header">
-        {isRunning && <span className="ag-swarm-live-dot" aria-hidden="true" />}
-        <span className="ag-swarm-brand">− Agent Swarm −</span>
-        <span className="ag-swarm-title">{data.title || 'Parallel Subagents'}</span>
+        <span className="ag-swarm-heading">
+          {isRunning ? <Loader2 size={13} className="ag-swarm-ico spin" /> : <Check size={13} className="ag-swarm-ico ok" />}
+          <span>Subagents</span>
+        </span>
         <span className="ag-swarm-meta">
-          {doneCount}/{data.total}
+          {doneCount}/{data.total} selesai
           {data.isolatedCount > 0 && (
-            <span className="ag-swarm-wt-badge" title="Subagents running in isolated worktrees">
-              <GitBranch size={11} /> {data.isolatedCount} wt
+            <span className="ag-swarm-wt-badge" title="Isolated worktrees">
+              <GitBranch size={11} /> {data.isolatedCount}
             </span>
           )}
         </span>
       </div>
 
-      <div className={`ag-swarm-grid ${data.workers.length === 1 ? 'single-col' : ''}`}>
+      <div className="ag-swarm-progress-bar" aria-hidden="true">
+        <div
+          className={`ag-swarm-progress-fill ${isRunning ? 'is-active' : 'is-done'}`}
+          style={{ width: `${Math.max(isRunning ? 4 : 100, pct)}%` }}
+        />
+      </div>
+
+      <div className="ag-swarm-list">
         {data.workers.map((w, idx) => {
-          const num = String(idx + 1).padStart(3, '0');
-          const fill = getWorkerBarFill(w);
-          const snippet = getWorkerSnippet(w);
-          const isSelected = selectedWorkerId === w.id;
+          const isOpen = expandedId === w.id;
+          const activity = getWorkerLiveActivity(w);
+          const recent = Array.isArray(w.recentTools) ? w.recentTools : [];
+          const toolTotal = Math.max(w.toolCount || 0, recent.length + (w.currentTool ? 1 : 0));
+
           return (
-            <button
-              key={w.id || idx}
-              type="button"
-              className={`ag-swarm-cell status-${w.status} ${isSelected ? 'is-selected' : ''}`}
-              style={{ '--swarm-i': idx }}
-              onClick={() => setSelectedWorkerId(isSelected ? null : w.id)}
-              title={`${w.id} (${w.agent})${w.worktree ? ` · worktree: ${w.worktree}` : ''}`}
-            >
-              <span className="ag-swarm-idx">{num}</span>
-              <span className="ag-swarm-bar-wrap" aria-hidden="true">
-                <span className="ag-swarm-bar-track">
-                  <span className="ag-swarm-bar-fill" style={{ width: `${fill}%` }} />
+            <div key={w.id || idx} className={`ag-swarm-row-wrap status-${w.status}`}>
+              <button
+                type="button"
+                className={`ag-swarm-row ${isOpen ? 'is-open' : ''}`}
+                onClick={() => setExpandedId(isOpen ? null : w.id)}
+                aria-expanded={isOpen}
+              >
+                <span className="ag-swarm-status-ico">
+                  {w.status === 'completed' && <Check size={12} className="ag-swarm-ico ok" />}
+                  {(w.status === 'failed' || w.status === 'aborted') && <X size={12} className="ag-swarm-ico err" />}
+                  {(w.status === 'running' || w.status === 'pending') && <Loader2 size={12} className="ag-swarm-ico spin" />}
                 </span>
-              </span>
-              <span className="ag-swarm-snippet">{snippet}</span>
-              {w.status === 'completed' && <CheckCircle2 size={11} className="ag-swarm-ico ok" />}
-              {(w.status === 'failed' || w.status === 'aborted') && <XCircle size={11} className="ag-swarm-ico err" />}
-              {w.status === 'running' && <Loader2 size={11} className="ag-swarm-ico spin" />}
-            </button>
+
+                <span className="ag-swarm-name">{w.id}</span>
+
+                <span className="ag-swarm-activity">
+                  {activity.tool && <span className="ag-swarm-tool-tag">{activity.tool}</span>}
+                  <span className="ag-swarm-activity-text">{activity.text}</span>
+                </span>
+
+                {toolTotal > 0 && (
+                  <span className="ag-swarm-tool-count">{toolTotal} tool</span>
+                )}
+
+                <span className="ag-swarm-chevron">
+                  {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                </span>
+              </button>
+
+              {isOpen && (
+                <div className="ag-swarm-detail">
+                  {w.assignment && w.assignment !== w.id && (
+                    <div className="ag-swarm-detail-task">{w.assignment}</div>
+                  )}
+
+                  {(w.currentTool || recent.length > 0) ? (
+                    <div className="ag-swarm-tool-log">
+                      {recent.map((rt, rIdx) => (
+                        <div key={rIdx} className={`ag-swarm-tool-entry ${rt.isError ? 'is-err' : ''}`}>
+                          <span className="ag-swarm-tool-mark">{rt.isError ? '✕' : '✓'}</span>
+                          <span className="ag-swarm-tool-tag">{formatToolLabel(rt.rawTool || rt.tool)}</span>
+                          <span className="ag-swarm-tool-args">{rt.args || rt.intent || '—'}</span>
+                          {(rt.added > 0 || rt.removed > 0) && (
+                            <span className="ag-swarm-tool-diff">
+                              {rt.added > 0 && <span className="add">+{rt.added}</span>}
+                              {rt.removed > 0 && <span className="del">-{rt.removed}</span>}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                      {w.currentTool && (
+                        <div className="ag-swarm-tool-entry is-live">
+                          <Loader2 size={11} className="ag-swarm-ico spin" />
+                          <span className="ag-swarm-tool-tag">{formatToolLabel(w.currentTool)}</span>
+                          <span className="ag-swarm-tool-args">{w.currentToolArgs || w.currentToolIntent || 'menjalankan…'}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="ag-swarm-empty">Belum ada tool yang dipanggil.</div>
+                  )}
+
+                  {w.error && <pre className="ag-swarm-detail-err">{w.error}</pre>}
+                  {w.output && (
+                    <pre className="ag-swarm-detail-out">
+                      {w.output.slice(0, 1200)}
+                      {w.output.length > 1200 ? '\n…' : ''}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
           );
         })}
       </div>
-
-      {selectedWorker && (
-        <div className="ag-swarm-detail">
-          <div className="ag-swarm-detail-head">
-            <span className="ag-swarm-detail-id">{selectedWorker.id}</span>
-            <span className="ag-swarm-detail-agent">{selectedWorker.agent}</span>
-            {(selectedWorker.worktree || selectedWorker.isolated) && (
-              <span className="ag-swarm-wt-badge">
-                <GitBranch size={11} /> {selectedWorker.worktree || 'isolated worktree'}
-              </span>
-            )}
-            {selectedWorker.durationMs > 0 && (
-              <span className="ag-swarm-detail-time">{(selectedWorker.durationMs / 1000).toFixed(1)}s</span>
-            )}
-          </div>
-          {selectedWorker.assignment && (
-            <div className="ag-swarm-detail-task">{selectedWorker.assignment}</div>
-          )}
-          {selectedWorker.error && (
-            <pre className="ag-swarm-detail-err">{selectedWorker.error}</pre>
-          )}
-          {selectedWorker.output && (
-            <pre className="ag-swarm-detail-out">
-              {selectedWorker.output.slice(0, 1800)}
-              {selectedWorker.output.length > 1800 ? '\n…' : ''}
-            </pre>
-          )}
-        </div>
-      )}
-
-      {isRunning && (
-        <div className="ag-swarm-footer">
-          <span className="ag-swarm-working">Working…</span>
-          <div className="ag-swarm-progress-bar">
-            <div
-              className="ag-swarm-progress-fill"
-              style={{ width: `${Math.max(10, overallPct)}%` }}
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 });

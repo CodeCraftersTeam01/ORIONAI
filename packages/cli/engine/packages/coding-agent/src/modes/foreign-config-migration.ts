@@ -451,7 +451,7 @@ function display(text: string): string {
 
 /** The offer for one tool: what it held, what cannot be kept, and the question. */
 function describe(found: InheritedConfig, agentDir: string): string {
-	const lines = [`omp no longer reads ${found.tool.label} config from ${shortenPath(found.tool.root)}.`];
+	const lines = [`Orion no longer reads ${found.tool.label} config from ${shortenPath(found.tool.root)}.`];
 	if (found.items.length > 0) {
 		// One line per kind: column padding only lines up in monospace, and Tern draws dialogs proportionally.
 		lines.push("You were inheriting:");

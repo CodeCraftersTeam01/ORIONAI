@@ -109,7 +109,7 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 	const last = model.lastRefresh();
 
 	const header = (title: string): string => {
-		const left = ` ${pen.bold("omp ps")} ${pen.dim("·")} ${title}`;
+		const left = ` ${pen.bold("orion ps")} ${pen.dim("·")} ${title}`;
 		const right = pen.dim(last ? `updated ${formatDuration(now - last)} ago` : "updating…");
 		const pad = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 1);
 		return truncate(`${left}${" ".repeat(pad)}${right}`, width);

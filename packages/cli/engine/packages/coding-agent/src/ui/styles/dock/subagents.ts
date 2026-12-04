@@ -12,6 +12,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -29,9 +30,10 @@ const MIN_DETAIL = 8;
 /** Widest detail. */
 const MAX_DETAIL = 40;
 
-function headLine(theme: Theme, entry: SubagentEntry, width: number): string {
+function headLine(theme: Theme, entry: SubagentEntry, width: number, spinnerGlyph?: string): string {
 	const accent = (text: string): string => theme.fg("accent", text);
-	const dot = theme.fg(entry.waiting ? "muted" : "accent", theme.symbols.symbol("status.running"));
+	const glyph = spinnerGlyph || theme.symbols.symbol("status.running");
+	const dot = theme.fg(entry.waiting ? "muted" : "accent", glyph);
 	const id = truncate(entry.displayId, Math.max(0, width - 2));
 	const type = entry.agent?.trim();
 	const badge =
@@ -99,13 +101,17 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 	const rows = ["", `${pad}${hint && gap >= 2 ? `${title}${" ".repeat(gap)}${hint}` : title}`];
 	const hits: Hit[] = [];
 	const shown = entries.slice(0, layout.items);
+	const frames = theme.symbols.spinnerFrames;
+	const baseSpinnerIdx = !cx.reduceMotion && frames.length > 0 ? spinnerIndex(cx, frames.length) : -1;
 	const live = preview && shown.some(entry => entry.call?.live && entry.call.startedAt !== undefined);
 	const now = live ? cx.now() : 0;
 	shown.forEach((entry, index) => {
 		const last = index === shown.length - 1;
 		const top = rows.length;
 		const branch = `${dim(symbols.symbol(last ? "tree.last" : "tree.branch"))} `;
-		rows.push(`${pad}${truncate(` ${branch}${headLine(theme, entry, rowWidth)}`, content, "")}`);
+		const spinnerGlyph =
+			baseSpinnerIdx >= 0 && !entry.waiting ? frames[(baseSpinnerIdx + index) % frames.length] : undefined;
+		rows.push(`${pad}${truncate(` ${branch}${headLine(theme, entry, rowWidth, spinnerGlyph)}`, content, "")}`);
 		if (preview && entry.call) {
 			const hang = last ? "   " : `${dim(symbols.symbol("tree.vertical"))}  `;
 			rows.push(`${pad}${truncate(` ${hang}${callLine(theme, entry.call, rowWidth, now)}`, content, "")}`);
