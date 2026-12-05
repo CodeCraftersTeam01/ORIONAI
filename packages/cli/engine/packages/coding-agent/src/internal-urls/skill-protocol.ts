@@ -73,19 +73,38 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 		throw new Error("skill:// URL requires a skill name: skill://<name>");
 	}
 
+	const findSkill = (name: string): Skill | undefined => {
+		const exact = skills.find(s => s.name === name);
+		if (exact) return exact;
+		const lower = name.toLowerCase();
+		return skills.find(s => s.name.toLowerCase() === lower);
+	};
+
 	let urlPath = url.pathname;
 	let skill: Skill | undefined;
 	if (urlPath.length > 1) {
+		// Handle sibling skill references like `skill://antislop/skills/antislop-ui/SKILL.md`
+		const siblingMatch = urlPath.match(/^\/skills\/([^/]+)(\/.*)?$/i);
+		if (siblingMatch) {
+			const siblingName = decodeURIComponent(siblingMatch[1]!);
+			const siblingSkill = findSkill(siblingName);
+			if (siblingSkill) {
+				const rest = siblingMatch[2] ?? "";
+				const normalizedRest = /^\/skill\.md$/i.test(rest) ? "" : rest;
+				return { skill: siblingSkill, urlPath: normalizedRest };
+			}
+		}
+
 		// A namespaced skill (`<plugin>/<name>`) spans the host and the first
 		// path segment. Skill names never contain `/`, so an exact match here
 		// is unambiguous and wins over reading `<name>` as a path relative to
 		// a bare skill that happens to share the namespace's name.
 		const slash = urlPath.indexOf("/", 1);
 		const namespaced = `${skillName}/${decodeURIComponent(slash === -1 ? urlPath.slice(1) : urlPath.slice(1, slash))}`;
-		skill = skills.find(s => s.name === namespaced);
+		skill = findSkill(namespaced);
 		if (skill) urlPath = slash === -1 ? "" : urlPath.slice(slash);
 	}
-	skill ??= skills.find(s => s.name === skillName);
+	skill ??= findSkill(skillName);
 	if (!skill) {
 		const available = skills.map(s => s.name);
 		const availableStr = available.length > 0 ? available.join(", ") : "none";
@@ -117,6 +136,13 @@ async function skillTargetPath(
 		const resolvedBaseDir = path.resolve(skill.baseDir);
 		if (!resolvedPath.startsWith(resolvedBaseDir + path.sep) && resolvedPath !== resolvedBaseDir) {
 			throw new Error("Path traversal is not allowed");
+		}
+		// Fallback: if `<skillName>.md` (e.g. `skill://antislop/antislop.md`) is requested and absent, resolve to SKILL.md
+		if (!directory && !create && relativePath.toLowerCase() === `${skill.name.toLowerCase()}.md`) {
+			const exists = await statIfExists(resolvedPath);
+			if (!exists) {
+				resolvedPath = path.resolve(skill.filePath);
+			}
 		}
 	}
 	// Agent Plugin skills (§4.1): every target, including the bare instruction
