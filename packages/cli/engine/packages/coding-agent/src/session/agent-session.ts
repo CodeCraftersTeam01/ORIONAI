@@ -3287,6 +3287,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#todo.syncFromBranch();
 				this.#modelMentions.syncFromBranch();
 			},
+			todoPhases: () => this.getTodoPhases(),
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => this.#stats.rebaseAfterCompaction(),

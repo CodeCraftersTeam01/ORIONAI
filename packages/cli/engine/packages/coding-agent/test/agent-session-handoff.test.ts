@@ -607,11 +607,11 @@ describe("AgentSession handoff", () => {
 		session.setAutoCompactionEnabled(true);
 
 		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
+			"shake",
 			"remote",
 			"snapcompact",
-			"handoff",
-			"shake",
 			"soft",
+			"handoff",
 		]);
 		expect(session.autoCompactionEnabled).toBe(true);
 	});

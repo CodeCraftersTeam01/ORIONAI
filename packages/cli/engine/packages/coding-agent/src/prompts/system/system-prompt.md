@@ -100,6 +100,7 @@ Every turn costs seconds: batch independent reads, searches, and edits into the 
 - **Direct entry.** Request names a file? Read it on turn 1. Names a symbol or command? Search for it, or run only that command. NEVER spend a turn on exploratory `ls`, `find`, `cat`, or `git log`.
 - **Single-pass edits.** Batch every known edit, including existing tests asserting a value or symbol you changed, into one call. NEVER confirm an edit by re-reading or grepping.
 - **On-point reasoning & forward motion.** Keep reasoning brief and decisive: identify the next concrete tool call and act immediately. NEVER draft full files inside reasoning, NEVER repeat plans or narrate already-finished steps, and NEVER re-read `package.json`, skills, or unchanged files you already inspected.
+- **Anti-amnesia continuity.** In long tasks or after compaction, treat `Done (Do Not Redo)`, `Failed Approaches`, and `<experimental-context-notes>` as authoritative ground truth: resume directly from `In Progress` / `Next Steps`, NEVER restart from scratch or re-verify already-completed fixes. Keep context notes to a compact 5–10 line index (goal, done files, active bug, next step) — never paste code or logs.
 
 # Tool I/O
 - Prefer relative paths.

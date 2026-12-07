@@ -22,11 +22,14 @@ Format (omit inapplicable sections):
 
 ## Progress
 
-### Done
-- [x] [Include previously done and newly completed items]
+### Done (Do Not Redo)
+- [x] [Include previously done and newly completed/verified items with exact files/symbols — never redo these]
 
 ### In Progress
 - [ ] [Current work—update based on progress]
+
+### Failed Approaches (Do Not Repeat)
+- [Preserve ruled-out hypotheses and failed attempts; add new ones so they are never retried]
 
 ### Blocked
 - [Current blockers—remove if resolved]
@@ -35,7 +38,7 @@ Format (omit inapplicable sections):
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
 
 ## Next Steps
-1. [Update based on current state]
+1. [Update based on current state — continue directly from here]
 
 ## Critical Context
 - [Preserve important context; add new if needed]

@@ -132,6 +132,7 @@ import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import type { ShakeMode, ShakeResult } from "./shake-types";
+import type { TodoPhase } from "../tools/todo";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
@@ -510,6 +511,45 @@ class ManualCompactionNoOpError extends Error {
 	}
 }
 
+/** Format live todo phases into a compact, low-token compaction context block so finished tasks are never redone. */
+export function formatTodoPhasesForCompaction(phases: readonly TodoPhase[], maxItems = 30): string | undefined {
+	const lines: string[] = [];
+	let total = 0;
+	let omitted = 0;
+
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			const content = task.content?.trim();
+			if (!content) continue;
+			total++;
+			if (lines.length >= maxItems) {
+				omitted++;
+				continue;
+			}
+			const marker =
+				task.status === "completed"
+					? "[x]"
+					: task.status === "in_progress"
+						? "[>]"
+						: task.status === "abandoned"
+							? "[-]"
+							: "[ ]";
+			const suffix = task.status === "in_progress" ? " (in_progress)" : "";
+			lines.push(`- ${marker} ${content}${suffix}`);
+		}
+	}
+
+	if (total === 0) return undefined;
+	if (omitted > 0) {
+		lines.push(`- ... (${omitted} more task${omitted === 1 ? "" : "s"} omitted)`);
+	}
+
+	return [
+		"Active Todo Checklist (authoritative progress — preserve [x] items under Done (Do Not Redo) and continue from [>]/[ ] items):",
+		...lines,
+	].join("\n");
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -536,6 +576,7 @@ export interface SessionMaintenanceHost {
 	messages(): AgentMessage[];
 	baseSystemPrompt(): string[];
 	goalModeState(): GoalModeState | undefined;
+	todoPhases?(): TodoPhase[];
 	planReferencePath(): string;
 	nonMessageTokenSource(): NonMessageTokenSource;
 	hasExperimentalContextRolloverTools(): boolean;
@@ -4313,6 +4354,13 @@ export class SessionMaintenance {
 			hookContext = result?.context;
 			hookPrompt = result?.prompt;
 			preserveData = result?.preserveData;
+		}
+
+		if (!hookCompaction) {
+			const todoSnapshot = formatTodoPhasesForCompaction(this.#host.todoPhases?.() ?? []);
+			if (todoSnapshot) {
+				hookContext = hookContext ? [...hookContext, todoSnapshot] : [todoSnapshot];
+			}
 		}
 
 		if (hookCompaction) {

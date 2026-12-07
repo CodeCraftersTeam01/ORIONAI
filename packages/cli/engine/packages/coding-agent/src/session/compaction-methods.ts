@@ -41,13 +41,13 @@ export const COMPACTION_METHOD_CHOICES = [
 /** One selectable automatic context-maintenance method. */
 export type CompactionMethod = (typeof COMPACTION_METHOD_CHOICES)[number]["value"];
 
-/** Default fallback order: server-native first, portable summary last. */
+/** Default fallback order: zero-token local shake first, then server-native, portable summary, and handoff. */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
+	"shake",
 	"remote",
 	"snapcompact",
-	"handoff",
-	"shake",
 	"soft",
+	"handoff",
 ];
 
 const COMPACTION_METHODS: Record<CompactionMethod, true> = {

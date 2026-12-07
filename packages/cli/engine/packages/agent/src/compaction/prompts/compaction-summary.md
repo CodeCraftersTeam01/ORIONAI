@@ -12,11 +12,14 @@ You MUST use this format (sections can be omitted if not applicable):
 
 ## Progress
 
-### Done
-- [x] [Completed tasks/changes]
+### Done (Do Not Redo)
+- [x] [Completed & verified fixes/changes — include exact files/symbols so the next turn NEVER repeats them]
 
 ### In Progress
 - [ ] [Current work]
+
+### Failed Approaches (Do Not Repeat)
+- [Dead-end hypotheses, reverted attempts, or errors already ruled out]
 
 ### Blocked
 - [Issues preventing progress]
@@ -25,7 +28,7 @@ You MUST use this format (sections can be omitted if not applicable):
 - **[Decision]**: [Brief rationale]
 
 ## Next Steps
-1. [Ordered list of next actions]
+1. [Ordered list of next actions — resume directly here without re-investigating Done items]
 
 ## Critical Context
 - [Important data, pending questions, references]
