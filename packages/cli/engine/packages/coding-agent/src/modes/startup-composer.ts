@@ -27,7 +27,7 @@ const STARTUP_DEFAULTS: StartupPreferences = {
 	autocompleteMaxVisible: 5,
 	vim: false,
 	imeSafeCursor: false,
-	screen: "inline",
+	screen: "fullscreen",
 };
 
 /** Inputs available at the CLI prepaint boundary before command modules load. */

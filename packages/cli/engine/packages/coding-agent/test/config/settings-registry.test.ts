@@ -13,7 +13,7 @@ import {
 	cfgBashPatterns,
 	DEFAULT_BASH_INTERCEPTOR_RULES,
 } from "@oh-my-pi/pi-coding-agent/exec/settings";
-import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSteeringMode, cfgTuiScreen } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgTemperature,
@@ -35,6 +35,9 @@ const resolved = (setting: { get(s: Settings): unknown; provenance(s: Settings):
 ];
 
 describe("settings registry", () => {
+	it("defaults CLI screen to fullscreen for transcript scrolling", () => {
+		expect(cfgTuiScreen.default).toBe("fullscreen");
+	});
 	const box = useSettingsSandbox();
 
 	it("ranks a runtime override over an override env, that env over persisted layers, and a fallback env only over the default", () => {
