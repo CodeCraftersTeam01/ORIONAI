@@ -95,10 +95,40 @@ ORIONAI/
 
 ## 🚀 Quickstart
 
+### Opsi 1 — Instalasi Instan 1 Baris (Direkomendasikan)
+
+**macOS / Linux (`curl`)**:
+```bash
+curl -fsSL https://raw.githubusercontent.com/CodeCraftersTeam01/ORIONAI/feat/cli-package/scripts/install.sh | bash
+```
+
+**Windows PowerShell (`irm`)**:
+```powershell
+irm https://raw.githubusercontent.com/CodeCraftersTeam01/ORIONAI/feat/cli-package/scripts/install.ps1 | iex
+```
+
+Setelah selesai, langsung ketik `orion` di terminal mana saja!
+
+### Opsi 2 — Global Install via `npm`
+
+```bash
+# Install langsung dari GitHub dan aktifkan perintah global `orion`
+npm install -g git+https://github.com/CodeCraftersTeam01/ORIONAI.git#feat/cli-package
+
+# Atau jika dari folder lokal hasil clone:
+npm install && npm link
+```
+
+Setelah itu langsung panggil:
+```bash
+orion
+```
+
 ### Prasyarat
 - **Node.js**: versi `18.0.0` atau yang lebih baru
 - **NPM**: versi `9.0.0` atau yang lebih baru
-- **OS**: macOS, Linux, atau Windows (WSL disarankan)
+- **Bun**: otomatis terpasang jika memakai installer `curl` / `irm` (opsional untuk engine CLI penuh)
+- **OS**: macOS, Linux, atau Windows
 
 ### 1. Kloning & Instalasi Dependensi
 ```bash

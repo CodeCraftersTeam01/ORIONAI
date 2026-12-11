@@ -13,8 +13,16 @@
   ],
   "files": [
     "bin",
+    "scripts/postinstall.mjs",
     "packages/cli",
+    "!packages/cli/engine/target",
+    "!packages/cli/engine/node_modules",
+    "!packages/cli/engine/packages/*/node_modules",
+    "!packages/cli/engine/packages/*/dist",
+    "!packages/cli/engine/packages/natives/native/*.node",
     "packages/server",
+    "!packages/server/node_modules",
+    "!packages/server/data",
     "packages/web/dist",
     "README.md",
     "LICENSE"
@@ -28,7 +36,8 @@
     "dev:server": "npm --prefix packages/server run dev",
     "dev:web": "npm --prefix packages/web run dev",
     "lint": "npm --prefix packages/web run lint",
-    "install:all": "npm install"
+    "install:all": "npm install",
+    "postinstall": "node scripts/postinstall.mjs"
   },
   "keywords": [
     "orion",
@@ -44,11 +53,13 @@
   "license": "MIT",
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^8.7.1",
     "helmet": "^8.3.0",
-    "morgan": "^1.10.0"
+    "morgan": "^1.10.0",
+    "pino": "^10.4.0"
   }
 }

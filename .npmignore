@@ -27,3 +27,12 @@ scratch/
 test/
 tests/
 __tests__/
+*.docx
+*.xlsx
+
+# Engine build artifacts & nested node_modules (installed on target via bun)
+packages/cli/engine/target
+packages/cli/engine/node_modules
+packages/cli/engine/packages/*/node_modules
+packages/cli/engine/packages/*/dist
+packages/cli/engine/packages/natives/native/*.node
