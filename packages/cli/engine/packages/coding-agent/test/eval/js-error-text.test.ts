@@ -37,7 +37,7 @@ describe("uncaught JavaScript cell errors", () => {
 		for (const frame of shown) expect(frame).toMatch(/\(js-cell-[0-9a-f-]+\.js:\d+:\d+\)$/);
 		expect(result.output).not.toContain(REPO_ROOT);
 		expect(result.output).toMatch(
-			/\n {4}\(\d+ omp frames? hidden; catch the error and print e\.stack to see them\)$/,
+			/\n {4}\(\d+ orion frames? hidden; catch the error and print e\.stack to see them\)$/,
 		);
 	});
 
@@ -63,19 +63,19 @@ describe("uncaught JavaScript cell errors", () => {
 		{
 			name: "frame-looking lines inside a multiline message",
 			code: `throw new Error(${JSON.stringify(multiline)});`,
-			has: [`Error: ${multiline}\n`, "omp frames hidden;"],
+			has: [`Error: ${multiline}\n`, "orion frames hidden;"],
 			lacks: [REPO_ROOT],
 		},
 		{
 			name: "cached multiline diagnostics after the message changes",
 			code: `${cachedError(multiline, "changed")} throw error;`,
 			has: [`Error: ${multiline}\n`],
-			lacks: ["omp frames hidden"],
+			lacks: ["orion frames hidden"],
 		},
 		{
 			name: "a decorated assertion stack",
 			code: 'import assert from "node:assert"; assert.strictEqual(1, 2);',
-			has: ["AssertionError [ERR_ASSERTION]", "omp frames hidden;"],
+			has: ["AssertionError [ERR_ASSERTION]", "orion frames hidden;"],
 			lacks: [REPO_ROOT],
 		},
 		{
@@ -94,7 +94,7 @@ describe("uncaught JavaScript cell errors", () => {
 			name: "a cached rejection stack keeping old and current diagnostics",
 			code: `${cachedError(oldMessage, currentMessage)} Promise.reject(error); ${rejectAndYield}`,
 			has: [`Error: ${oldMessage}\n`, `Error: Unhandled rejection (missing await?): ${currentMessage}`],
-			lacks: ["omp frames hidden"],
+			lacks: ["orion frames hidden"],
 		},
 		{
 			name: "a current header embedded in a stale rejection diagnostic",
@@ -122,7 +122,7 @@ console.log(formatCellError(${JSON.stringify(stack)}, { filename: "js-cell-1.js"
 		expect(code).toBe(0);
 		expect(stdout).toContain("at asset (/opt/omp/lib.ts:1:2)");
 		expect(stdout).not.toContain(ERROR_TEXT);
-		expect(stdout).toContain("(1 omp frame hidden)");
+		expect(stdout).toContain("(1 orion frame hidden)");
 	});
 });
 
@@ -158,7 +158,7 @@ describe("formatCellError", () => {
 				helper,
 				"    at <anonymous> (:0:43)",
 				"    at browser.call (js-cell-1d89.js)",
-				"    (7 omp frames hidden; catch the error and print e.stack to see them)",
+				"    (7 orion frames hidden; catch the error and print e.stack to see them)",
 			].join("\n"),
 		);
 	});
@@ -171,7 +171,7 @@ describe("formatCellError", () => {
 			`    at theirs (${at("opt/omp/node_modules/puppeteer-core/lib/b.js")}:3:4)`,
 		].join("\n");
 		expect(formatCellError(stack, { ...source, cwd: at("opt/omp/node_modules/my-project") })).toBe(
-			["Error: x", mine, "    (1 omp frame hidden)"].join("\n"),
+			["Error: x", mine, "    (1 orion frame hidden)"].join("\n"),
 		);
 	});
 
@@ -188,7 +188,7 @@ describe("formatCellError", () => {
 		expect(output).toContain(parse);
 		expect(output).toContain("at run (js-cell-1d89.js:1:2)");
 		expect(output).not.toContain("pi-coding-agent");
-		expect(output).toContain("(2 omp frames hidden;");
+		expect(output).toContain("(2 orion frames hidden;");
 	});
 
 	it("hides a global install below the working directory rather than treating it as project-local", () => {
@@ -205,6 +205,6 @@ describe("formatCellError", () => {
 		});
 		expect(output).toContain(helper);
 		expect(output).not.toContain("puppeteer-core");
-		expect(output).toContain("(1 omp frame hidden)");
+		expect(output).toContain("(1 orion frame hidden)");
 	});
 });

@@ -250,22 +250,22 @@ function puppeteerHandle(
 /** Why a relay that is not ready cannot be used. */
 const RELAY_FAILURES: Partial<Record<RelayWaitOutcome, (cdpUrl: string) => string>> = {
 	unreachable: cdpUrl =>
-		`Nothing serves the omp browser relay at ${cdpUrl}: Chrome is not running with the omp extension. Open Chrome; if the extension is loaded, run \`omp browser-relay install\` to register its native host.`,
+		`Nothing serves the Orion browser relay at ${cdpUrl}: Chrome is not running with the Orion extension. Open Chrome; if the extension is loaded, run \`orion browser-relay install\` to register its native host.`,
 	"no-extension": cdpUrl =>
-		`The omp browser relay at ${cdpUrl} is up, but its browser never said hello. Reload the omp extension in Chrome.`,
+		`The Orion browser relay at ${cdpUrl} is up, but its browser never said hello. Reload the Orion extension in Chrome.`,
 	"outdated-relay": cdpUrl =>
-		`The browser relay at ${cdpUrl} comes from an older omp. Run \`omp browser-relay install\` with this omp, then reload the omp extension in Chrome.`,
-	"outdated-extension": () => `The omp extension is out of date. ${UPDATE_RELAY_EXTENSION}`,
+		`The browser relay at ${cdpUrl} comes from an older Orion CLI. Run \`orion browser-relay install\` with this Orion CLI, then reload the Orion extension in Chrome.`,
+	"outdated-extension": () => `The Orion extension is out of date. ${UPDATE_RELAY_EXTENSION}`,
 };
 
 async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
 	if (!kind.cdpUrl) {
 		throw new ToolError(
-			"No local omp browser relay found. Open Chrome with the omp extension, or configure browser.relayUrl.",
+			"No local Orion browser relay found. Open Chrome with the Orion extension, or configure browser.relayUrl.",
 		);
 	}
 	const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-	// The omp extension's native host serves the relay while Chrome runs; nothing here starts it.
+	// The Orion extension's native host serves the relay while Chrome runs; nothing here starts it.
 	const { windowsInstance } = kind;
 	let outcome = await waitForRelayExtension(cdpUrl, opts.signal, { windowsInstance });
 	if (windowsInstance !== undefined && outcome !== "ready") {
@@ -275,7 +275,7 @@ async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Pr
 				: outcome === "no-extension"
 					? "the Windows relay has not heard from Chrome"
 					: "the Windows relay or Chrome extension is incompatible";
-		throw new ToolError(`Cannot connect to the Windows omp browser relay at ${cdpUrl}: ${reason}.`);
+		throw new ToolError(`Cannot connect to the Windows Orion browser relay at ${cdpUrl}: ${reason}.`);
 	}
 	// A host from an older omp keeps serving across upgrades. Restart an incompatible one from the installed omp,
 	// and a compatible older one only while no CDP client uses it; an older one that stays is still usable.
